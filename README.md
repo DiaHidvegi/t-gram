@@ -26,13 +26,12 @@ in as what they were.
 
 ## Features
 
-- 📥 **HTML and JSON exports**, including multi-page exports (`messages.html`, `messages2.html`, …).
-- 🎞️ **Media keeps its form.** Photos, videos, round videos, voice messages, GIFs, stickers, music and files.
+- 📱 **Phone-friendly, no login.** With `pack`, you share a zip to Telegram on your phone.
 - 💬 **Replies keep their context**, as a quote line built from the reply links in the export.
-- 📱 **No login needed** with `pack`: you share the result to Telegram on your phone.
-- 🔍 **Offline preview.** `inspect` shows exactly what would be sent, without logging in.
-- ⚠️ **Clear warnings** before anything risky, such as importing into a chat that already has messages.
+- 🎞️ **Attachments come back as they were.** Photos, videos, voice messages, music and files; round videos, GIFs and stickers too with `import`.
 - 🛡️ **Safe with untrusted exports.** Files are confined to the export folder, message text can't forge messages, and the session never touches the disk.
+- 📥 **Either export format**: HTML or JSON, including multi-page exports (`messages.html`, `messages2.html`, …).
+- 🔍 **No surprises.** `inspect` previews everything offline, and clear warnings come before anything risky.
 
 ## Quick start
 
