@@ -1,0 +1,972 @@
+//! `t-gram`: re-import a Telegram chat export into Telegram.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Read, Write};
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{FixedOffset, Offset, Utc};
+use clap::{Args, Parser, Subcommand};
+use futures_util::FutureExt;
+use zeroize::Zeroizing;
+
+use t_gram::export;
+use t_gram::import::{self, ImportApi, Progress};
+use t_gram::model::MediaKind;
+use t_gram::model::{Chat, ExportFormat};
+use t_gram::safe_fs::ExportRoot;
+use t_gram::sanitize::for_terminal;
+use t_gram::telegram::{self, Connection, Prompter, Target, TargetKind, TelegramImportApi};
+use t_gram::whatsapp::{self, Batch, BatchLimits, ImportPlan, PlannedMedia, RenderOptions};
+
+#[derive(Parser)]
+#[command(
+    name = "t-gram",
+    version,
+    about = "Re-import a Telegram chat export (HTML or JSON) into Telegram",
+    long_about = "Re-import a chat exported with Telegram Desktop (\"Export chat history\", HTML or \
+JSON) into a Telegram chat, using Telegram's official history-import API.\n\n\
+Run `inspect` first: it works offline and shows exactly what would be imported."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check an export offline and show what would be imported. Sends nothing anywhere.
+    Inspect {
+        #[command(flatten)]
+        export: ExportArgs,
+        /// Also write the generated WhatsApp-format chat file to this new file
+        /// (must not exist yet; created readable only by you).
+        #[arg(long, value_name = "FILE")]
+        write_chat_txt: Option<PathBuf>,
+        /// List every media file that would be uploaded and how it will
+        /// appear in Telegram.
+        #[arg(long)]
+        list_media: bool,
+    },
+    /// Log in to Telegram and import an export into a chat.
+    ///
+    /// Needs your own API ID and API hash from https://my.telegram.org, typed
+    /// when asked (the hash without echo; TG_API_ID / TG_API_HASH environment
+    /// variables also work). The login session is kept in memory only and is
+    /// logged out at the end.
+    Import {
+        #[command(flatten)]
+        export: ExportArgs,
+        /// Destination by public username (e.g. @someone). Without it you
+        /// search your chats and pick one.
+        #[arg(long, value_name = "@USERNAME")]
+        to: Option<String>,
+        /// Resume an interrupted import at this batch (1-based). Use the same
+        /// export and options as the first run so batches line up.
+        #[arg(long, value_name = "N")]
+        start_batch: Option<usize>,
+    },
+}
+
+#[derive(Args)]
+struct ExportArgs {
+    /// The folder Telegram Desktop created (contains messages.html or result.json).
+    export_dir: PathBuf,
+    /// Time zone for the timestamps in the generated chat file, e.g. +01:00.
+    /// Default +00:00. Only change this if a trial import shows shifted times.
+    #[arg(long, value_name = "+HH:MM", allow_hyphen_values = true)]
+    utc_offset: Option<String>,
+    /// Only use the first N messages (for a trial import into a test group).
+    #[arg(long, value_name = "N")]
+    limit: Option<usize>,
+    /// Large chats are imported in batches: at most this many messages per batch.
+    #[arg(long, value_name = "N", default_value_t = 10_000)]
+    batch_messages: usize,
+    /// At most this many megabytes of media per batch (a single larger file
+    /// gets a batch of its own).
+    #[arg(long, value_name = "MB", default_value_t = 2048)]
+    batch_media_mb: u64,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("error: cannot start async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        match cli.command {
+            Command::Inspect {
+                export,
+                write_chat_txt,
+                list_media,
+            } => inspect(&export, write_chat_txt.as_deref(), list_media),
+            Command::Import {
+                export,
+                to,
+                start_batch,
+            } => run_import(&export, to, start_batch).await,
+        }
+    });
+    // A prompt interrupted by Ctrl-C leaves a thread blocked on stdin; do
+    // not wait for it.
+    runtime.shutdown_background();
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {}", for_terminal(&format!("{error:#}"), 4000));
+            if let Some(t_gram::Error::UnsafePath { .. }) = error.downcast_ref::<t_gram::Error>() {
+                eprintln!(
+                    "The export references a file in a way Telegram Desktop never does. It may have been \
+                     tampered with. Nothing was uploaded."
+                );
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct Prepared {
+    root: ExportRoot,
+    chat: Chat,
+    plan: ImportPlan,
+    offset: FixedOffset,
+}
+
+fn prepare(args: &ExportArgs) -> Result<Prepared> {
+    let offset = match &args.utc_offset {
+        Some(text) => export::parse_offset(text).ok_or_else(|| {
+            anyhow!(
+                "invalid --utc-offset {:?}; use a value like +01:00",
+                for_terminal(text, 20)
+            )
+        })?,
+        None => Utc.fix(),
+    };
+    let root = ExportRoot::open(&args.export_dir)?;
+    let chat = export::load(&root)?;
+    let plan = whatsapp::render(
+        &chat,
+        &root,
+        &RenderOptions {
+            utc_offset: offset,
+            limit: args.limit,
+            batch: BatchLimits {
+                max_messages: args.batch_messages,
+                max_media_bytes: args.batch_media_mb.saturating_mul(1024 * 1024),
+                ..BatchLimits::default()
+            },
+            // Random per run: chat participants cannot predict file names.
+            name_base: None,
+        },
+    )?;
+    Ok(Prepared {
+        root,
+        chat,
+        plan,
+        offset,
+    })
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS.get(unit).unwrap_or(&"?"))
+}
+
+fn describe_batch(batch: &Batch) -> String {
+    let range = match (batch.first, batch.last) {
+        (Some(first), Some(last)) => format!(
+            "{} → {}",
+            first.format("%Y-%m-%d %H:%M"),
+            last.format("%Y-%m-%d %H:%M UTC")
+        ),
+        _ => String::new(),
+    };
+    format!(
+        "batch {}: {} messages, {} media ({}), {}",
+        batch.number,
+        batch.message_count,
+        batch.media.len(),
+        human_bytes(batch.media_bytes()),
+        range
+    )
+}
+
+fn print_summary(prepared: &Prepared) {
+    let Prepared {
+        chat, plan, offset, ..
+    } = prepared;
+    let format = match chat.format {
+        ExportFormat::Html => "HTML",
+        ExportFormat::Json => "JSON",
+    };
+    let title = chat
+        .title
+        .as_deref()
+        .map_or_else(|| "(untitled)".to_string(), |t| for_terminal(t, 80));
+    println!("Export:      \"{title}\" ({format} export)");
+    println!(
+        "Messages:    {} to import ({} in export, {} service entries skipped)",
+        plan.message_count,
+        chat.messages.len(),
+        chat.skipped_service
+    );
+    if let (Some(first), Some(last)) = (plan.first, plan.last) {
+        println!(
+            "Period:      {} → {} (written as UTC{})",
+            first.format("%Y-%m-%d %H:%M UTC"),
+            last.format("%Y-%m-%d %H:%M UTC"),
+            offset
+        );
+    }
+    let senders: Vec<String> = plan
+        .senders
+        .iter()
+        .take(10)
+        .map(|(name, count)| format!("{} ({count})", for_terminal(name, 48)))
+        .collect();
+    let more = plan.senders.len().saturating_sub(10);
+    println!(
+        "Senders:     {}{}",
+        senders.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    );
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    for media in plan.media() {
+        *kinds.entry(media.kind.label()).or_insert(0) += 1;
+    }
+    let kinds: Vec<String> = kinds
+        .iter()
+        .map(|(k, n)| format!("{n} {k}{}", if *n == 1 { "" } else { "s" }))
+        .collect();
+    println!(
+        "Media:       {} files, {}{}",
+        plan.media_count(),
+        human_bytes(plan.media_bytes()),
+        if kinds.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", kinds.join(", "))
+        }
+    );
+    if plan.missing_media > 0 {
+        println!(
+            "Missing:     {} attachment(s) not in the export (a short note is imported instead)",
+            plan.missing_media
+        );
+    }
+    if plan.oversized_media > 0 {
+        println!(
+            "Too large:   {} file(s) over Telegram's 2000 MB per-file upload limit (a short note \
+             is imported instead)",
+            plan.oversized_media
+        );
+    }
+    if plan.batches.len() == 1 {
+        println!("Batches:     1 (imported in one go)");
+    } else {
+        println!(
+            "Batches:     {} (imported one after another, oldest first)",
+            plan.batches.len()
+        );
+        let shown: Vec<&Batch> = if plan.batches.len() <= 12 {
+            plan.batches.iter().collect()
+        } else {
+            let head = plan.batches.iter().take(5);
+            let tail = plan.batches.iter().skip(plan.batches.len() - 5);
+            head.chain(tail).collect()
+        };
+        let mut previous = 0;
+        for batch in shown {
+            if batch.number > previous + 1 {
+                println!("  …");
+            }
+            println!("  {}", describe_batch(batch));
+            previous = batch.number;
+        }
+    }
+    if !chat.warnings.is_empty() {
+        println!("Warnings:    {}", chat.warnings.len());
+        for warning in chat.warnings.iter().take(10) {
+            println!("  - {}", for_terminal(warning, 200));
+        }
+        if chat.warnings.len() > 10 {
+            println!("  - …");
+        }
+    }
+    print_unusual_media(plan);
+}
+
+/// How a planned media file will appear in Telegram.
+fn describe_media(media: &PlannedMedia) -> String {
+    let preferred = import::MediaSpec::preferred(media);
+    let mut parts: Vec<String> = Vec::new();
+    let shown_as = match (&preferred, media.kind) {
+        (import::MediaSpec::Photo, _) => "photo",
+        (_, MediaKind::Voice) => "voice message",
+        (_, MediaKind::RoundVideo) => "round video message",
+        (_, MediaKind::Video) => "video",
+        (_, MediaKind::Animation) => "GIF",
+        (_, MediaKind::Sticker) => "sticker",
+        (_, MediaKind::Audio) => "music",
+        (_, MediaKind::Photo) => "image file",
+        (_, MediaKind::File) => "file",
+    };
+    parts.push(shown_as.to_string());
+    if let (Some(w), Some(h)) = (media.meta.width, media.meta.height) {
+        parts.push(format!("{w}×{h}"));
+    }
+    if let Some(d) = media.meta.duration.filter(|d| *d > 0.0) {
+        let secs = d.round() as u64;
+        parts.push(format!("{}:{:02}", secs / 60, secs % 60));
+    }
+    if matches!(media.kind, MediaKind::File | MediaKind::Audio) {
+        if let Some(name) = &media.meta.file_name {
+            parts.push(format!("\"{}\"", for_terminal(name, 60)));
+        }
+    }
+    if media.thumbnail.is_some() {
+        parts.push("with preview".to_string());
+    }
+    parts.push(human_bytes(media.file.size));
+    parts.join(", ")
+}
+
+fn inspect(args: &ExportArgs, write_chat_txt: Option<&Path>, list_media: bool) -> Result<ExitCode> {
+    let prepared = prepare(args)?;
+    print_summary(&prepared);
+    if list_media {
+        println!("\nMedia files:");
+        for batch in &prepared.plan.batches {
+            for media in &batch.media {
+                println!(
+                    "  [batch {}] {} → {}",
+                    batch.number,
+                    for_terminal(&media.file.rel_path, 80),
+                    describe_media(media)
+                );
+            }
+        }
+    }
+    if let Some(path) = write_chat_txt {
+        write_private_new_file(path, prepared.plan.chat_txt().as_bytes())?;
+        println!(
+            "\nWrote the generated chat file to {} (all batches, readable only by you). It \
+             contains your messages: delete it when you are done.",
+            path.display()
+        );
+    }
+    println!("\nNothing was sent anywhere. Use `t-gram import` to import.");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Create `path` exclusively (fails if it exists, including as a symlink),
+/// with owner-only permissions.
+fn write_private_new_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("cannot create {} (it must not exist yet)", path.display()))?;
+    file.write_all(contents).context("cannot write file")?;
+    file.sync_all().context("cannot write file")?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Terminal input
+
+fn read_line_blocking(prompt: &str) -> io::Result<String> {
+    let mut stdout = io::stdout();
+    stdout.write_all(prompt.as_bytes())?;
+    stdout.flush()?;
+    let mut line = String::new();
+    let read = io::stdin().lock().take(4096).read_line(&mut line)?;
+    if read == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "input was closed",
+        ));
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Read a line without blocking the async runtime (so Ctrl-C is noticed).
+async fn ask(prompt: &str) -> Result<String> {
+    let prompt = prompt.to_string();
+    tokio::task::spawn_blocking(move || read_line_blocking(&prompt))
+        .await
+        .context("input task failed")?
+        .context("cannot read input")
+}
+
+struct TerminalPrompter;
+
+impl Prompter for TerminalPrompter {
+    fn line(&mut self, prompt: &str) -> io::Result<String> {
+        read_line_blocking(prompt)
+    }
+
+    fn secret(&mut self, prompt: &str) -> io::Result<Zeroizing<String>> {
+        rpassword::prompt_password(prompt).map(Zeroizing::new)
+    }
+
+    fn info(&mut self, message: &str) {
+        println!("{message}");
+    }
+}
+
+fn credentials() -> Result<(i32, Zeroizing<String>)> {
+    println!(
+        "You need your own API ID and API hash from https://my.telegram.org → \"API development tools\"."
+    );
+    let api_id = match std::env::var("TG_API_ID") {
+        Ok(value) => value,
+        Err(_) => read_line_blocking("API ID: ")?,
+    };
+    let api_id: i32 = api_id
+        .trim()
+        .parse()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| anyhow!("the API ID must be a positive number"))?;
+    let api_hash = match std::env::var("TG_API_HASH") {
+        Ok(value) => Zeroizing::new(value),
+        Err(_) => rpassword::prompt_password("API hash (input hidden): ").map(Zeroizing::new)?,
+    };
+    let api_hash = Zeroizing::new(api_hash.trim().to_string());
+    if api_hash.len() != 32 || !api_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("the API hash must be 32 hexadecimal characters");
+    }
+    Ok((api_id, api_hash))
+}
+
+// ---------------------------------------------------------------------------
+// Import
+
+/// How far an import run got, for resume instructions.
+#[derive(Clone, Copy, Default)]
+struct RunStatus {
+    /// Batch currently being imported (1-based).
+    batch: Option<usize>,
+    /// Whether Telegram was already asked to start that batch.
+    starting: bool,
+}
+
+/// Tell the user how to continue after an interrupted or failed run.
+fn print_resume_hint(status: RunStatus, total: usize, start_uncertain: bool) {
+    let Some(batch) = status.batch else {
+        eprintln!("Nothing was imported.");
+        return;
+    };
+    let done = if batch > 1 {
+        format!("Batches 1 to {} are imported. ", batch - 1)
+    } else {
+        String::new()
+    };
+    if start_uncertain {
+        let next = if batch < total {
+            format!(
+                "continue with the same command plus --start-batch {}",
+                batch + 1
+            )
+        } else {
+            "the import is complete".to_string()
+        };
+        eprintln!(
+            "{done}The connection ended while batch {batch} of {total} was being started, so it may \
+             or may not have been imported. Check the chat for its messages: if they are there, \
+             {next}; otherwise run the same command plus --start-batch {batch}."
+        );
+    } else if batch == 1 {
+        eprintln!("Nothing was imported. Run the same command again to start over.");
+    } else {
+        eprintln!(
+            "{done}Batch {batch} of {total} was not imported (nothing from it is visible). \
+             Continue with the same command plus --start-batch {batch}."
+        );
+    }
+}
+
+/// Resolves on Ctrl-C, SIGTERM or SIGHUP (terminal closed), so the session
+/// can be logged out before exiting.
+async fn shutdown_signal() {
+    async fn ctrl_c() {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        async fn wait(kind: SignalKind) {
+            match signal(kind) {
+                Ok(mut stream) => {
+                    stream.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        }
+        tokio::select! {
+            () = ctrl_c() => {}
+            () = wait(SignalKind::terminate()) => {}
+            () = wait(SignalKind::hangup()) => {}
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c().await;
+}
+
+async fn run_import(
+    args: &ExportArgs,
+    to: Option<String>,
+    start_batch: Option<usize>,
+) -> Result<ExitCode> {
+    let username = match to {
+        Some(to) => Some(
+            telegram::normalize_username(&to)
+                .ok_or_else(|| anyhow!("--to must be a public username like @someone"))?,
+        ),
+        None => None,
+    };
+
+    let prepared = prepare(args)?;
+    let total = prepared.plan.batches.len();
+    let start = start_batch.unwrap_or(1);
+    if start == 0 || start > total {
+        bail!("--start-batch must be between 1 and {total} for this export and these options");
+    }
+    print_summary(&prepared);
+    if start > 1 {
+        println!(
+            "Resuming:    at batch {start} of {total}; batches 1 to {} are assumed to be imported \
+             already.",
+            start - 1
+        );
+    }
+    println!();
+
+    let (api_id, api_hash) = credentials()?;
+    println!("Connecting to Telegram…");
+    let connection = Connection::connect(api_id);
+    let login = telegram::log_in(&connection, &api_hash, &mut TerminalPrompter).await;
+    drop(api_hash);
+    if let Err(error) = login {
+        let _ = connection.log_out().await;
+        return Err(error).context("login failed");
+    }
+    println!(
+        "Logged in. This session exists only in memory and will be logged out when the tool exits.\n"
+    );
+
+    // From here on we hold an authorization: always log out, including on
+    // errors and Ctrl-C.
+    let status = Cell::new(RunStatus::default());
+    let session = AssertUnwindSafe(import_session(
+        &connection,
+        &prepared,
+        username,
+        start,
+        &status,
+    ))
+    .catch_unwind();
+    let outcome = tokio::select! {
+        result = session => Some(result.unwrap_or_else(|_| {
+            Err(anyhow!("internal error (a library panicked); stopping safely"))
+        })),
+        () = shutdown_signal() => None,
+    };
+    match connection.log_out().await {
+        Ok(()) => println!("Logged out: the temporary session was destroyed."),
+        Err(error) => eprintln!(
+            "warning: could not log out ({}). Terminate the session \"t-gram history importer\" in \
+             Telegram under Settings → Devices.",
+            for_terminal(&error.to_string(), 300)
+        ),
+    }
+    match outcome {
+        Some(Ok(code)) => Ok(code),
+        Some(Err(error)) => {
+            let uncertain = matches!(
+                error.downcast_ref::<import::ImportError>(),
+                Some(import::ImportError::StartUncertain { .. })
+            );
+            print_resume_hint(status.get(), total, uncertain);
+            Err(error)
+        }
+        None => {
+            eprintln!("Interrupted.");
+            let status = status.get();
+            print_resume_hint(status, total, status.starting);
+            Ok(ExitCode::from(130))
+        }
+    }
+}
+
+fn describe_target(target: &Target) -> String {
+    let name = for_terminal(&target.name, 64);
+    let username = target
+        .username
+        .as_deref()
+        .map(|u| format!(" (@{})", for_terminal(u, 32)))
+        .unwrap_or_default();
+    let kind = match target.kind {
+        TargetKind::PrivateChat {
+            mutual_contact: true,
+        } => "private chat",
+        TargetKind::PrivateChat {
+            mutual_contact: false,
+        } => "private chat, NOT a mutual contact (Telegram will refuse)",
+        TargetKind::Supergroup => "group",
+    };
+    let phone = target
+        .phone
+        .as_deref()
+        .map(|p| format!(", +{}", for_terminal(p.trim_start_matches('+'), 20)))
+        .unwrap_or_default();
+    format!("{name}{username} — {kind} (id {}{phone})", target.id)
+}
+
+async fn choose_target(
+    connection: &Connection,
+    username: Option<String>,
+) -> Result<Option<Target>> {
+    if let Some(username) = username {
+        return telegram::resolve_username(connection, &username)
+            .await?
+            .map(Some)
+            .ok_or_else(|| anyhow!("@{username} is not a person or group you can import into"));
+    }
+    println!("Loading your chats…");
+    let list = telegram::list_targets(connection).await?;
+    if list.targets.is_empty() {
+        bail!(
+            "no chat you can import into was found (private chats, or groups where you can change group info)"
+        );
+    }
+    if list.skipped_basic_groups > 0 {
+        println!(
+            "({} basic group(s) hidden: Telegram only imports into supergroups.)",
+            list.skipped_basic_groups
+        );
+    }
+    loop {
+        let query = ask(
+            "Search your chats for the destination (part of the name; Enter = all; q = quit): ",
+        )
+        .await?;
+        let query = query.trim().to_lowercase();
+        if query == "q" {
+            return Ok(None);
+        }
+        let needle = query.trim_start_matches('@');
+        let matches: Vec<&Target> = list
+            .targets
+            .iter()
+            .filter(|t| {
+                needle.is_empty()
+                    || t.name.to_lowercase().contains(needle)
+                    || t.username
+                        .as_deref()
+                        .is_some_and(|u| u.to_lowercase().contains(needle))
+            })
+            .take(30)
+            .collect();
+        if matches.is_empty() {
+            println!("No matching chats.");
+            continue;
+        }
+        for (index, target) in matches.iter().enumerate() {
+            println!("  [{}] {}", index + 1, describe_target(target));
+        }
+        let pick = ask("Number of the destination chat (Enter = search again): ").await?;
+        if let Some(target) = pick
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| matches.get(i))
+        {
+            return Ok(Some((*target).clone()));
+        }
+    }
+}
+
+/// Whether two names share a whole word (case-insensitive, ignoring
+/// punctuation and invisible characters).
+fn names_look_related(export_title: &str, target_name: &str) -> bool {
+    fn words(s: &str) -> Vec<String> {
+        for_terminal(s, 256)
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 2)
+            .map(str::to_string)
+            .collect()
+    }
+    let target = words(target_name);
+    words(export_title).iter().any(|w| target.contains(w))
+}
+
+/// Folders Telegram Desktop puts media into.
+const EXPORT_MEDIA_FOLDERS: &[&str] = &[
+    "photos",
+    "files",
+    "video_files",
+    "voice_messages",
+    "round_video_messages",
+    "stickers",
+    "animations",
+    "audio_files",
+    "music",
+    "contacts",
+];
+
+/// Media references outside Telegram's usual folders. Not dangerous in
+/// itself (everything stays confined to the export folder), but worth a
+/// look: a tampered export could point at unrelated files that happen to be
+/// in the same folder.
+fn unusual_media(plan: &ImportPlan) -> Vec<String> {
+    plan.media()
+        .filter(|m| {
+            let mut parts = m.file.rel_path.split('/');
+            let first = parts.next().unwrap_or("");
+            parts.next().is_none() || !EXPORT_MEDIA_FOLDERS.contains(&first)
+        })
+        .map(|m| m.file.rel_path.clone())
+        .collect()
+}
+
+fn print_unusual_media(plan: &ImportPlan) {
+    let unusual = unusual_media(plan);
+    if unusual.is_empty() {
+        return;
+    }
+    println!(
+        "CHECK:       {} media file(s) are outside Telegram's usual media folders. Make sure they \
+         belong to this chat (use `inspect --list-media` to see every file):",
+        unusual.len()
+    );
+    for path in unusual.iter().take(10) {
+        println!("  - {}", for_terminal(path, 120));
+    }
+    if unusual.len() > 10 {
+        println!("  - …");
+    }
+}
+
+async fn import_session(
+    connection: &Connection,
+    prepared: &Prepared,
+    username: Option<String>,
+    start: usize,
+    status: &Cell<RunStatus>,
+) -> Result<ExitCode> {
+    let Prepared {
+        root, chat, plan, ..
+    } = prepared;
+    let batches: Vec<&Batch> = plan.batches.iter().skip(start - 1).collect();
+    let Some(first_batch) = batches.first() else {
+        bail!("no batches to import");
+    };
+    let total = plan.batches.len();
+    let api = TelegramImportApi::new(connection);
+
+    let Some(target) = choose_target(connection, username).await? else {
+        println!("Cancelled; nothing was imported.");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let confirm_text = api
+        .check_peer(&target.peer)
+        .await
+        .context("Telegram does not allow importing into this chat")?;
+
+    let title = chat.title.as_deref().unwrap_or("(untitled)");
+    let messages: usize = batches.iter().map(|b| b.message_count).sum();
+    let media: usize = batches.iter().map(|b| b.media.len()).sum();
+    let media_bytes: u64 = batches.iter().map(|b| b.media_bytes()).sum();
+    println!("\nReady to import");
+    println!(
+        "  From:  \"{}\": {messages} messages, {media} media files ({})",
+        for_terminal(title, 64),
+        human_bytes(media_bytes)
+    );
+    println!("  Into:  {}", describe_target(&target));
+    if batches.len() > 1 || start > 1 {
+        println!(
+            "  How:   batches {start} to {total}, one after another. Between batches Telegram may \
+             ask to wait until the previous one is processed; the tool waits automatically."
+        );
+    }
+    if !names_look_related(title, &target.name) {
+        println!(
+            "  NOTE:  the export's chat name and the destination's name have no word in common. \
+             Is this the right chat?"
+        );
+    }
+    print_unusual_media(plan);
+    println!("  Telegram says: {}", for_terminal(&confirm_text, 1000));
+    println!(
+        "\nThe imported messages will be visible to everyone in that chat. An import cannot be \
+         undone automatically (the messages can be deleted afterwards)."
+    );
+    let answer = ask("Type IMPORT to start (anything else cancels): ").await?;
+    if answer.trim() != "IMPORT" {
+        println!("Cancelled; nothing was imported.");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Only now, after confirmation, does any message text go to Telegram:
+    // first the format check on the opening lines.
+    println!("Checking the generated chat file with Telegram…");
+    let parsed = api
+        .check_history_import(&first_batch.head())
+        .await
+        .context("Telegram rejected the chat file; nothing was imported")?;
+    if parsed.group && matches!(target.kind, TargetKind::PrivateChat { .. }) {
+        println!(
+            "Note: Telegram reads the export as a group chat; importing into the private chat anyway."
+        );
+    }
+
+    let options = import::RunOptions::default();
+    for batch in batches {
+        let number = batch.number;
+        status.set(RunStatus {
+            batch: Some(number),
+            starting: false,
+        });
+        let prefix = if total > 1 {
+            format!("[batch {number}/{total}] ")
+        } else {
+            String::new()
+        };
+        if total > 1 {
+            println!("\n{}", describe_batch(batch));
+        }
+        import::run(
+            &api,
+            &target.peer,
+            batch,
+            root,
+            &options,
+            |progress| match progress {
+                Progress::ChatFile { bytes } => {
+                    println!("{prefix}Uploading the chat file ({})…", human_bytes(bytes));
+                }
+                Progress::Waiting { seconds } => println!(
+                    "{prefix}Telegram is still processing an earlier import into this chat (or is \
+                     rate-limiting); waiting {} min {} s, then continuing automatically…",
+                    seconds / 60,
+                    seconds % 60
+                ),
+                Progress::Initialized => println!("{prefix}Import created on Telegram."),
+                Progress::Media {
+                    index,
+                    total,
+                    bytes,
+                } => println!(
+                    "{prefix}Uploading media {index}/{total} ({})…",
+                    human_bytes(bytes)
+                ),
+                Progress::MediaFallback { index } => println!(
+                    "{prefix}  media {index}: Telegram rejected the preferred format; sent as a \
+                     plain file instead."
+                ),
+                Progress::Starting => {
+                    status.set(RunStatus {
+                        batch: Some(number),
+                        starting: true,
+                    });
+                    println!("{prefix}Starting the import…");
+                }
+                Progress::Retrying {
+                    attempt,
+                    of,
+                    reason,
+                } => {
+                    status.set(RunStatus {
+                        batch: Some(number),
+                        starting: false,
+                    });
+                    println!(
+                        "{prefix}Temporary problem ({}). Nothing from this batch is visible yet; \
+                         trying the batch again (attempt {attempt} of {of}) shortly…",
+                        for_terminal(&reason, 300)
+                    );
+                }
+            },
+        )
+        .await?;
+        println!("{prefix}Handed to Telegram.");
+    }
+
+    println!(
+        "\nDone. Telegram processes imports in the background; the messages will appear in the \
+         chat shortly."
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_formatting() {
+        assert_eq!(human_bytes(10), "10 B");
+        assert_eq!(human_bytes(1536), "1.5 KB");
+        assert_eq!(human_bytes(10 * 1024 * 1024), "10.0 MB");
+    }
+
+    #[test]
+    fn related_names() {
+        assert!(names_look_related("Salim Sulley Wangabi", "Salim"));
+        assert!(!names_look_related("Alice Example", "Bob"));
+    }
+
+    #[test]
+    fn private_file_is_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.txt");
+        write_private_new_file(&path, b"x").unwrap();
+        assert!(write_private_new_file(&path, b"y").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(dir.path().join("target.txt"), &link).unwrap();
+            assert!(write_private_new_file(&link, b"z").is_err());
+            assert!(!dir.path().join("target.txt").exists());
+        }
+    }
+}
