@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{FixedOffset, Local, Offset};
+use chrono::{FixedOffset, Local, Offset, Utc};
 use clap::{Args, Parser, Subcommand};
 use futures_util::FutureExt;
 use zeroize::Zeroizing;
@@ -85,7 +85,12 @@ struct ExportArgs {
     /// local time). Only change this if a trial import shows shifted times.
     #[arg(long, value_name = "+HH:MM", allow_hyphen_values = true)]
     utc_offset: Option<String>,
-    /// Only use the first N messages (for a trial import into a test group).
+    /// Only use messages sent on or after this date, in your local time:
+    /// 2019-06-01 or "2019-06-01 18:30". Combine with --limit for a trial
+    /// that covers a particular period (e.g. a summer month).
+    #[arg(long, value_name = "DATE")]
+    since: Option<String>,
+    /// Only use the first N messages (from --since on, if given).
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
     /// Split large chats into several imports of at most N messages each.
@@ -192,6 +197,7 @@ fn prepare(args: &ExportArgs) -> Result<Prepared> {
         &root,
         &RenderOptions {
             utc_offset: offset,
+            since: args.since.as_deref().map(parse_since).transpose()?,
             limit: args.limit,
             batch: BatchLimits {
                 max_messages: args.batch_messages,
@@ -209,6 +215,42 @@ fn prepare(args: &ExportArgs) -> Result<Prepared> {
         plan,
         offset,
     })
+}
+
+/// Parse `--since`: `YYYY-MM-DD` or `YYYY-MM-DD HH:MM` (also with `T`), in
+/// this computer's time zone.
+fn parse_since(text: &str) -> Result<chrono::DateTime<Utc>> {
+    use chrono::{NaiveDate, NaiveDateTime, TimeZone};
+    let text = text.trim();
+    let naive = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M")
+        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M"))
+        .ok()
+        .or_else(|| {
+            NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "invalid --since {:?}; use a date like 2019-06-01 or \"2019-06-01 18:30\"",
+                for_terminal(text, 40)
+            )
+        })?;
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| {
+            Local
+                .from_local_datetime(&(naive + chrono::Duration::hours(1)))
+                .earliest()
+        })
+        .map(|t| t.with_timezone(&Utc))
+        .ok_or_else(|| {
+            anyhow!(
+                "--since {:?} is not a valid local time",
+                for_terminal(text, 40)
+            )
+        })
 }
 
 fn human_bytes(bytes: u64) -> String {
@@ -1143,6 +1185,29 @@ mod tests {
                     .tail("Include messages from both of you (for a trial, raise --limit)."),
             );
             println!("{}", notice::render("Please read before importing", &all));
+        }
+    }
+
+    #[test]
+    fn since_dates() {
+        let day = parse_since("2019-06-01").unwrap();
+        let minute = parse_since("2019-06-01 18:30").unwrap();
+        assert_eq!(parse_since("2019-06-01T18:30").unwrap(), minute);
+        assert_eq!((minute - day).num_minutes(), 18 * 60 + 30);
+        assert_eq!(
+            day.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+            "2019-06-01 00:00"
+        );
+        for bad in [
+            "",
+            "yesterday",
+            "01.06.2019",
+            "2019-13-01",
+            "2019-06-01 25:00",
+        ] {
+            assert!(parse_since(bad).is_err(), "{bad:?}");
         }
     }
 

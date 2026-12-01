@@ -84,7 +84,11 @@ pub struct RenderOptions {
     /// in UTC arrived shifted by the user's UTC offset). Callers should pass
     /// the user's current UTC offset; the default (UTC) suits tests only.
     pub utc_offset: FixedOffset,
-    /// Import only the first `n` messages (useful for a trial run).
+    /// Import only messages sent at or after this moment (useful for a trial
+    /// run that should include a particular period).
+    pub since: Option<DateTime<Utc>>,
+    /// Import only the first `n` messages (after `since`; useful for a trial
+    /// run).
     pub limit: Option<usize>,
     /// How to split the chat into imports.
     pub batch: BatchLimits,
@@ -102,6 +106,7 @@ impl Default for RenderOptions {
     fn default() -> Self {
         Self {
             utc_offset: Utc.fix(),
+            since: None,
             limit: None,
             batch: BatchLimits::default(),
             name_base: None,
@@ -260,18 +265,24 @@ pub fn render(chat: &Chat, root: &ExportRoot, options: &RenderOptions) -> Result
             "batch limits must be positive".to_string(),
         ));
     }
-    let messages: &[Message] = match options.limit {
-        Some(0) => {
-            return Err(Error::InvalidOption(
-                "--limit must be at least 1".to_string(),
-            ));
-        }
-        Some(n) => chat
-            .messages
-            .get(..n.min(chat.messages.len()))
-            .unwrap_or(&chat.messages),
-        None => &chat.messages,
-    };
+    if options.limit == Some(0) {
+        return Err(Error::InvalidOption(
+            "--limit must be at least 1".to_string(),
+        ));
+    }
+    let messages: Vec<&Message> = chat
+        .messages
+        .iter()
+        .filter(|m| options.since.is_none_or(|since| m.timestamp >= since))
+        .take(options.limit.unwrap_or(usize::MAX))
+        .collect();
+    if messages.is_empty() {
+        return Err(Error::Empty(if options.since.is_some() {
+            "no messages on or after the --since date".to_string()
+        } else {
+            "the export contains no messages".to_string()
+        }));
+    }
 
     let mut plan = ImportPlan {
         batches: Vec::new(),
@@ -1574,6 +1585,52 @@ mod tests {
         let txt = plan.chat_txt();
         assert_eq!(header_lines(&txt).len(), 4, "{txt}");
         assert_eq!(txt.matches("<attached: ").count(), 1, "{txt}");
+    }
+
+    #[test]
+    fn since_selects_a_period() {
+        let (_d, root) = root();
+        let messages: Vec<Message> = (0..10)
+            .map(|i| {
+                with_id(
+                    msg(1_545_902_910 + i * 3600, "Bob", &format!("m{i}")),
+                    i,
+                    None,
+                )
+            })
+            .chain([with_id(
+                msg(1_545_902_910 + 10 * 3600, "Alice", "re"),
+                10,
+                Some(1),
+            )])
+            .collect();
+        let since = Utc.timestamp_opt(1_545_902_910 + 5 * 3600, 0).unwrap();
+        let plan = |since, limit| {
+            render(
+                &chat(messages.clone()),
+                &root,
+                &RenderOptions {
+                    since,
+                    limit,
+                    ..test_options()
+                },
+            )
+        };
+        let from_five = plan(Some(since), None).unwrap();
+        assert_eq!(from_five.message_count, 6);
+        assert_eq!(from_five.first, Some(since));
+        let two = plan(Some(since), Some(2)).unwrap();
+        let txt = two.chat_txt();
+        assert!(txt.contains(": m5\n") && txt.contains(": m6\n") && !txt.contains(": m7\n"));
+        // Replies still quote messages from before the --since date.
+        assert!(
+            plan(Some(since), None)
+                .unwrap()
+                .chat_txt()
+                .contains("↪ Bob: m1")
+        );
+        let late = Utc.timestamp_opt(1_545_902_910 + 99 * 3600, 0).unwrap();
+        assert!(matches!(plan(Some(late), None), Err(Error::Empty(_))));
     }
 
     #[test]
