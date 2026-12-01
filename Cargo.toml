@@ -2,8 +2,10 @@
 name = "t-gram"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 description = "Re-import a Telegram chat export (HTML or JSON) into Telegram via the official history-import API"
+license = "MIT"
+repository = "https://github.com/DiaHidvegi/t-gram"
 publish = false
 # `examples/` holds private chat exports, not Cargo examples.
 autoexamples = false

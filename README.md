@@ -1,217 +1,346 @@
+<div align="center">
+
 # t-gram
 
-Re-import a chat you exported from Telegram back into Telegram.
+**Put your exported Telegram chats back into Telegram, with original dates, photos, voice messages and videos.**
 
-Telegram's [history import API](https://core.telegram.org/api/import) accepts
-chat exports from WhatsApp, LINE and KakaoTalk, but not Telegram's own
-exports. `t-gram` converts a Telegram Desktop export (HTML or JSON) into the
-WhatsApp format Telegram's importer understands, then runs the official
-import with your messages and media.
+[![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange?logo=rust)](https://www.rust-lang.org)
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-brightgreen)](#security)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)](#install)
+[![Uses](https://img.shields.io/badge/uses-official%20history%20import%20API-2aa1da)](https://core.telegram.org/api/import)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-## Requirements
+[Quick start](#quick-start) · [Features](#features) · [How it works](#how-it-works) · [Security](#security) · [CLI](#cli-reference) · [FAQ](#faq)
 
-- Rust (install with [rustup](https://rustup.rs)). Then `cargo build --release`.
-  The binary is at `target/release/t-gram`.
-- Your own **API ID and API hash** from <https://my.telegram.org> →
-  *API development tools*.
-- A destination Telegram accepts for imports:
-  - a **private chat with a mutual contact** (you both have each other saved
-    as contacts), or
-  - a **supergroup** where you are the owner or an admin with the *Change
-    group info* right. Basic groups become supergroups when you change
-    certain settings, such as making the history visible to new members.
+</div>
 
-## Usage
+---
 
-1. **Export** the chat in Telegram Desktop: open the chat, then ⋮ → *Export chat
-   history*. Pick HTML or JSON and tick the media you want included.
+Telegram can import chat histories from WhatsApp, LINE and KakaoTalk, but not
+from **Telegram's own exports**. If you exported a chat with Telegram Desktop
+(*Export chat history*), there has been no way to bring it back: after the
+other person deleted it, after a chat was lost, or to merge it into a group.
 
-2. **Inspect it offline.** This sends nothing anywhere:
+**t-gram** fills that gap. It reads a Telegram Desktop export, converts it into
+a format Telegram's official importer accepts, and uploads it through the
+[history import API](https://core.telegram.org/api/import). Messages keep
+their original timestamps, and every photo, voice note, round video and
+sticker goes back in as what it was.
 
-   ```sh
-   t-gram inspect ~/Downloads/Telegram\ Desktop/ChatExport_2026-12-01
-   ```
+```console
+$ t-gram inspect ~/Downloads/ChatExport_2024-11-17 --list-media
+Export:      "Alice Example" (HTML export)
+Messages:    1840 to import (1840 in export, 212 service entries skipped)
+Period:      2019-03-02 08:14 UTC → 2024-11-17 21:40 UTC (written as UTC+00:00)
+Senders:     Alice Example (951), Bob Example (889)
+Media:       64 files, 48.3 MB (3 files, 41 photos, 2 stickers, 6 videos, 4 video messages, 8 voice messages)
+Batches:     1 (imported in one go)
 
-   It prints the message count, the date range, the senders and the media.
-   Add `--list-media` to see every file and how it will appear (photo, voice
-   message, round video, …). Add `--write-chat-txt /some/new/file.txt` to see
-   the exact text that would be uploaded. That file is created readable only
-   by you; delete it afterwards.
+Media files:
+  [batch 1] photos/photo_12@14-07-2021_18-02-11.jpg → photo, 211.4 KB
+  [batch 1] voice_messages/audio_3@02-08-2021_09-15-40.ogg → voice message, 0:41, 88.0 KB
+  [batch 1] round_video_messages/file_1@11-09-2021_12-30-05.mp4 → round video message, 240×240, 0:12, with preview, 640.2 KB
+  [batch 1] video_files/video_2@24-12-2022_19-44-31.mp4 → video, 1080×1920, 0:37, with preview, 9.8 MB
+  [batch 1] files/thesis_final.pdf → file, "thesis_final.pdf", 2.4 MB
+  …
 
-3. **Do a trial import** of a few messages into a throwaway supergroup.
-   Check that the dates, senders and media look right:
+Nothing was sent anywhere. Use `t-gram import` to import.
+```
 
-   ```sh
-   t-gram import <export-dir> --limit 20
-   ```
+## Features
 
-4. **Import for real:**
+- 📥 **Both export formats.** HTML (`messages.html`, `messages2.html`, …) and
+  machine-readable JSON (`result.json`).
+- 🎞️ **Media keeps its original form.** Photos, videos, round video messages,
+  voice messages, GIFs, stickers, music and files go back in as what they
+  were. See the [full table](#media-fidelity).
+- 🕰️ **Original timestamps.** Messages appear at the time they were sent,
+  labelled as imported.
+- 📦 **No size limit.** Large chats are imported in resumable batches. The tool
+  waits automatically while Telegram processes each one and retries temporary
+  failures.
+- 🔍 **Offline preview.** `inspect` shows exactly what would be imported, without
+  logging in or sending anything.
+- 🛡️ **Built for untrusted input.**
+  - The export is confined to its own folder.
+  - Message text can't forge messages.
+  - Your session never touches the disk.
 
-   ```sh
-   t-gram import <export-dir>              # pick the destination from your chats
-   t-gram import <export-dir> --to @user   # or name it by public username
-   ```
+  [More below](#security).
+- 🦀 **One self-contained binary.** It is written in Rust with
+  `#![forbid(unsafe_code)]`, and talks to Telegram over MTProto through
+  [grammers](https://codeberg.org/Lonami/grammers).
 
-   You log in with your phone number, the login code and your two-step
-   verification password if you have one. You then pick the destination, see
-   Telegram's own confirmation text, and type `IMPORT` to start.
+## Quick start
 
-Type the API ID and hash when asked; the hash is read without echo. For
-scripting you can set `TG_API_ID` and `TG_API_HASH` instead, but environment
-variables can end up in shell history and are visible to other programs you
-run, so typing them is safer.
+### Install
 
-## Media: imported as it originally appeared
+```sh
+cargo install --git https://github.com/DiaHidvegi/t-gram
+```
 
-Each attachment is uploaded with the details Telegram needs to show it the way
-it looked in the original chat. Values the export recorded (for example a
-duration) are used first; the files' own headers fill the gaps.
+Or build from source:
+
+```sh
+git clone https://github.com/DiaHidvegi/t-gram
+cd t-gram
+cargo build --release        # binary: target/release/t-gram
+```
+
+You need [Rust](https://rustup.rs) 1.100 or newer. The tool is
+developed and tested on macOS. Linux should work too.
+
+### 1. Get API credentials
+
+Create an application at <https://my.telegram.org> → **API development tools**.
+You get an **API ID** and an **API hash**. Use your own, and never share the
+hash.
+
+### 2. Export the chat
+
+In **Telegram Desktop**: open the chat → ⋮ → **Export chat history**. Choose
+HTML or JSON, and tick the media types you want to bring back.
+
+### 3. Preview offline
+
+```sh
+t-gram inspect ChatExport_2024-11-17 --list-media
+```
+
+### 4. Do a trial import
+
+Create a throwaway group and import a few messages into it, to check the
+dates, senders and media:
+
+```sh
+t-gram import ChatExport_2024-11-17 --limit 20
+```
+
+### 5. Import
+
+```sh
+t-gram import ChatExport_2024-11-17             # pick the destination from your chats
+t-gram import ChatExport_2024-11-17 --to @bob   # or by public username
+```
+
+You log in with your phone number, the login code and your two-step
+verification password if you have one. Then you choose the destination,
+review Telegram's own confirmation text, and type `IMPORT`.
+
+> [!NOTE]
+> Telegram allows imports into **private chats with a mutual contact** (you
+> both have each other saved as contacts) and into **supergroups** where you
+> can change group info.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["Telegram Desktop export<br/>messages*.html or result.json<br/>+ media folders"] --> B["safe_fs<br/>confined, verified<br/>file access"]
+    B --> C["export<br/>HTML / JSON parsers"]
+    C --> D["whatsapp<br/>render, neutralise,<br/>batch"]
+    D --> E["import<br/>initHistoryImport →<br/>uploadImportedMedia →<br/>startHistoryImport"]
+    E --> F[("Telegram")]
+```
+
+1. **Read.** Every file is opened through a confined resolver. The HTML or JSON
+   is parsed into messages, senders and attachments.
+2. **Convert.** The chat is rendered in WhatsApp's iOS export format, the input
+   Telegram's importer understands. Media is described with the attributes
+   Telegram needs to show it as it originally appeared, using values from the
+   export or read from the files' own headers.
+3. **Import.** For each batch, the tool:
+   1. uploads the chat file;
+   2. uploads every media file;
+   3. asks Telegram to start the import.
+
+   Nothing becomes visible in the chat until that last step.
+
+## Media fidelity
 
 | In the original chat | Imported as |
 | --- | --- |
 | Photo | Photo |
-| Video | Video, with its size (portrait or landscape), duration and the export's preview image |
-| Round video message | Round video message (round flag, size, duration, preview) |
+| Video | Video with its size (portrait or landscape), duration and preview |
+| Round video message | Round video message |
 | Voice message | Voice message with its duration |
 | GIF | GIF (silent looping video) |
-| Sticker | Sticker, with its emoji (JSON exports) and size |
-| Music | Music, with title, performer and duration |
-| File | File with its original name, kept a file even if it is an image or video |
+| Sticker | Sticker with its size, and its emoji (JSON exports) |
+| Music | Music with title, performer and duration |
+| File | File under its original name, kept a file even if it is an image |
 
-If Telegram rejects one of these details for a file, the tool retries that
-file with fewer details (first without the preview, then as a plain file), so
-one odd file cannot block the import. Each such fallback is reported.
+If Telegram rejects a detail for one file, that file is retried in simpler
+form: first without its preview, then as a plain file. One odd file can't
+block the import, and each fallback is reported.
 
-Some things cannot be reproduced through the import API:
+## Large chats
 
-- **Voice waveforms:** voice messages play normally but show flat bars, since
-  the export does not include the waveform.
-- **Sticker packs:** imported stickers are not linked to their pack.
-- **Replies, reactions, edits, text formatting:** not carried over.
-- **Forwards:** shown as a "[Forwarded from …]" line.
-- **Locations, contacts, polls, calls:** become text.
-- **Media missing from the export:** becomes a short note. This happens when
-  the media type was not ticked when exporting.
+There is no limit on chat size. A large chat is split into **batches**, each a
+complete import of its own, imported oldest first. By default a batch holds at
+most 10,000 messages, 2 GB of media and 64 MB of text.
 
-## Large chats: batches and resuming
+- **Atomic.** A batch is invisible until it is complete.
+- **Patient.** When Telegram is still processing the previous batch, the tool
+  waits as long as Telegram asks.
+- **Self-healing.** A network drop, expired upload session or server error
+  before a batch starts retries the whole batch, up to 3 times.
+- **Resumable.** If a run still stops, the tool tells you which batches are
+  done and prints the command to continue, for example `--start-batch 4`.
 
-There is no limit on the size of the chat. HTML exports split into
-`messages.html`, `messages2.html`, `messages3.html`, … are read in order, and
-a gap in that numbering is reported. A large chat is imported in **batches**,
-oldest first. Each batch is a complete import of its own. By default a batch
-holds at most 10,000 messages, 2 GB of media and 64 MB of text; the
-`--batch-messages` and `--batch-media-mb` options change this. `inspect`
-lists the batches.
+The only limit batching can't remove is Telegram's own **2000 MB per file**.
+Such files are imported as a short note, and `inspect` counts them before
+anything is uploaded.
 
-- Nothing from a batch is visible in the chat until that batch is complete.
-- Telegram processes one import per chat at a time. If it asks to wait for the
-  previous batch to finish processing, the tool waits automatically.
-- A temporary failure (network drop, expired upload session, server error)
-  before a batch starts retries that batch from scratch, up to 3 times.
-- If a run still stops, the tool says which batches are done and prints the
-  command to continue, for example `--start-batch 4`. Use the same export and
-  options, so the batches line up and nothing is imported twice.
+## Security
 
-The one limit that batching cannot remove is Telegram's: a single file can be
-at most 2000 MB. Larger files (possible only if you raised Telegram Desktop's
-export size limit) are imported as a short note. `inspect` reports how many
-there are before anything is uploaded.
+Your chats are private, and an export can come from anywhere, so t-gram treats
+its input as untrusted and its credentials as secret.
 
-## Security model
+| Risk | How t-gram handles it |
+| --- | --- |
+| A crafted export makes the tool upload your other files (`../../.ssh/id_rsa`, symlinks, hard links) | All paths stay inside the export folder. The tool refuses traversal, absolute paths, URLs, symlinks anywhere in the path (`O_NOFOLLOW_ANY` on macOS), hard links, FIFOs, and files swapped after validation (inode and size check). Any violation aborts before anything is sent. |
+| Someone in the chat writes `[01/01/2020, 10:00:00] You: …` to forge a message | Lines that could be read as a message header get an invisible neutraliser. Attachment markers are defused. Upload names are randomised on every run. |
+| The login session gets stolen | The session lives only in memory. The tool always logs out (`auth.logOut`) on success, errors, Ctrl-C, SIGTERM, a closed terminal, and library panics. |
+| Credentials get exposed | The 2FA password and API hash are read without echo and held in self-wiping buffers. The password is verified with SRP, never sent. Credentials are never accepted as command-line arguments. |
+| Escape sequences in names or messages hijack your terminal | Everything printed is stripped of control, bidi and zero-width characters, and capped by display width. |
+| The chat goes into the wrong destination | The destination is shown with its ID (and phone for contacts), alongside Telegram's confirmation text and a name-mismatch warning. Nothing is sent before you type `IMPORT`. |
+| A hostile export exhausts memory or CPU | HTML is pre-scanned for absurd nesting before parsing. JSON is streamed with a byte budget per message. Every traversal and total are bounded. |
+| Malformed input crashes the tool | The crate forbids `unsafe`, and outside tests it denies `unwrap`, `expect`, `panic!` and unchecked indexing. Media headers are read by bounds-checked parsers. |
 
-- **Nothing is written to disk.** The login session (MTProto authorization
-  key) lives only in memory. After login the tool always logs out
-  (`auth.logOut`, which destroys the key on Telegram's side): on success, on
-  errors, on Ctrl-C, when the terminal is closed (SIGHUP), on SIGTERM, and if a
-  library panics. If logging out is impossible (for example the network is
-  gone), it tells you. Only a hard kill (`kill -9`, power loss) skips this. The
-  in-memory key is then lost with the process, but the session "t-gram
-  history importer" stays listed under Settings → Devices until Telegram
-  expires it, and you can terminate it there.
-- **Secrets are never echoed or stored.** The 2FA password and the API hash are
-  read without echo and held in buffers that wipe themselves when dropped.
-  Copies made inside the Telegram library are outside that guarantee. The
-  password is checked with SRP, so it is never sent to Telegram. Credentials are never accepted as
-  command-line arguments, because those end up in shell history and process
-  lists.
-- **The only network peer is Telegram.** All traffic is MTProto with
-  Telegram's built-in server keys (via [grammers](https://codeberg.org/Lonami/grammers)).
-  There is no telemetry and no logging output.
-- **The export folder is treated as untrusted.** Every file is opened through
-  a confined resolver, which refuses:
-  - `..` path components, absolute paths, URLs and backslashes;
-  - percent-encoded tricks;
-  - symlinks anywhere in the path;
-  - hard links, FIFOs and devices;
-  - files changed between validation and upload. Files are opened with
-    `O_NOFOLLOW_ANY` on macOS, which refuses a symlink in any path component
-    atomically, and each one's device, inode and size are checked against
-    what was validated.
+The only network peer is Telegram. There is no telemetry and no log output.
 
-  So a crafted export cannot get `~/.ssh/id_rsa` or any other file outside
-  the export uploaded. Any such reference aborts the whole run before anything
-  is sent.
+> [!IMPORTANT]
+> Exports contain private conversations. Keep them out of version control:
+> this repository ignores `examples/` for local test data.
 
-  Media stored outside Telegram's usual folders (`photos/`, `files/`, …) is
-  flagged before you confirm. That catches an export that points at unrelated
-  files sitting in the same folder.
-- **Malformed or hostile exports cannot exhaust the machine.**
-  - HTML pages are pre-scanned for absurd nesting depth or element counts
-    before parsing.
-  - Every traversal is bounded.
-  - `result.json` is streamed with a byte budget per message and bounded
-    readers for every field.
-  - Total retained text is capped.
+## CLI reference
 
-  All of these limits sit far above anything Telegram Desktop writes.
-- **Message text cannot forge messages.** Text written by others in the chat
-  could otherwise contain lines like `[01/01/2020, 10:00:00] You: …` or
-  `<attached: …>`.
-  - Any continuation line that starts with something other than a letter, or
-    has a date near its start, gets an invisible character in front.
-  - Attachment markers are replaced with look-alikes.
-  - Upload file names start from a random number on every run, so text cannot
-    guess another message's media.
-  - Sender names are single-line and colon-free.
+```text
+t-gram inspect <EXPORT_DIR> [OPTIONS]   Preview offline; sends nothing
+t-gram import  <EXPORT_DIR> [OPTIONS]   Log in and import
+```
 
-  Together these keep such text from being parsed as new messages or
-  attachments.
-- **Your terminal cannot be hijacked.** Before printing, text from the export
-  or from Telegram is stripped of:
-  - control characters and escape sequences;
-  - bidi overrides and zero-width characters.
+| Option | Applies to | Description |
+| --- | --- | --- |
+| `--list-media` | inspect | List every media file and how it will appear |
+| `--write-chat-txt <FILE>` | inspect | Write the generated chat file to a new file, readable only by you |
+| `--to <@USERNAME>` | import | Destination by public username (otherwise you pick from your chats) |
+| `--start-batch <N>` | import | Resume an interrupted import at batch `N` |
+| `--limit <N>` | both | Use only the first `N` messages (trial runs) |
+| `--utc-offset <+HH:MM>` | both | Time zone the timestamps are written in (default UTC) |
+| `--batch-messages <N>` | both | Messages per batch (default 10000) |
+| `--batch-media-mb <MB>` | both | Megabytes of media per batch (default 2048) |
 
-  It is also capped by display width, so a long name cannot wrap into a fake
-  line.
-- **Wrong-chat protection.** Before you type `IMPORT`, the tool shows:
-  - the destination with its Telegram ID (and phone number for contacts), so
-    people with the same name are told apart;
-  - Telegram's confirmation text;
-  - a warning if the export's chat name and the destination share no word.
+Credentials are prompted for. `TG_API_ID` and `TG_API_HASH` work for
+scripting, but typing them is safer.
 
-  No message text goes to Telegram before you confirm. Nothing becomes
-  visible in the chat until a batch's final `startHistoryImport` call. Any
-  failure before that leaves the chat untouched.
-- The crate forbids `unsafe` code. Outside tests it denies `unwrap`, `expect`,
-  `panic!` and unchecked indexing, so malformed input produces errors, not
-  crashes.
+## Use as a library
 
-Exports contain private conversations. Keep them out of version control:
-`examples/` is gitignored for that reason.
+The offline pipeline is a plain Rust library:
 
-## Limitations
+```rust
+use t_gram::{export, safe_fs::ExportRoot, whatsapp};
 
-Telegram documents the import API calls but not the format its server-side
-parser accepts. The tool uses WhatsApp's iOS export format (`[dd/mm/yyyy,
-HH:MM:SS] Name: text`), which Telegram's own apps import. Some behaviour can
-only be confirmed by a trial import:
+let root = ExportRoot::open("ChatExport_2024-11-17".as_ref())?;
+let chat = export::load(&root)?;
+let plan = whatsapp::render(&chat, &root, &whatsapp::RenderOptions::default())?;
 
-- **Timestamps** are written in UTC by default. Telegram's official apps send
-  their time zone when they connect, but this tool does not, so the server is
-  expected to read the times as UTC. If a trial import shows times shifted by
-  your UTC offset, use `--utc-offset +HH:MM`.
-- **Which side messages appear on** in a private chat is decided by
-  Telegram, presumably by matching sender names.
-- What cannot be reproduced is listed under "Media" above.
-- Imported messages show a small "imported" label and keep their original
-  dates. An import can't be undone as a whole, but the messages can be deleted.
+println!("{} messages in {} batch(es)", plan.message_count, plan.batches.len());
+for media in plan.media() {
+    println!("{} → {:?}", media.file.rel_path, media.kind);
+}
+```
+
+The import protocol (`t_gram::import`) is written against a small
+`ImportApi` trait. That makes it testable offline, and lets you plug in
+another MTProto client.
+
+## FAQ
+
+<details>
+<summary><b>Will the other person see the imported messages?</b></summary>
+
+Yes. Imported messages become part of the chat for everyone in it, marked as
+imported and shown at their original dates.
+</details>
+
+<details>
+<summary><b>Can I undo an import?</b></summary>
+
+Not as a whole, but the imported messages can be deleted like any others. Do
+the trial import into a throwaway group first.
+</details>
+
+<details>
+<summary><b>The times are shifted by a few hours.</b></summary>
+
+The chat file carries no time zone. t-gram writes times in UTC, which is what
+Telegram's server is expected to assume for third-party clients. If a trial
+import shows a shift, re-run with `--utc-offset +HH:MM`.
+</details>
+
+<details>
+<summary><b>Why do I need my own API ID?</b></summary>
+
+Telegram requires every client application to identify itself. Using your own
+credentials means nothing is shared with anyone else.
+</details>
+
+<details>
+<summary><b>Telegram says "not a mutual contact".</b></summary>
+
+For private chats, Telegram only allows imports when you both have each other
+saved as contacts. Alternatively, import into a group.
+</details>
+
+<details>
+<summary><b>What can't be brought back?</b></summary>
+
+- **Voice waveforms.** Voice messages play normally but show flat bars.
+- **Sticker packs.** Stickers aren't linked to their pack.
+- **Replies, reactions, edits and text formatting.**
+- **Forwards.** They become a "[Forwarded from …]" line.
+- **Locations, contacts and polls.** They become text.
+
+Telegram decides which side of a private chat each message appears on.
+</details>
+
+## Development
+
+```sh
+cargo test                    # unit, integration and fuzz-style tests
+cargo clippy --all-targets    # strict lints, must be clean
+cargo fmt
+```
+
+```text
+src/
+├── main.rs         CLI
+├── safe_fs.rs      confined, verified file access
+├── export/         HTML and JSON parsers (+ time handling)
+├── probe.rs        bounds-checked MP4 / Ogg Opus / WebP / JPEG header readers
+├── whatsapp.rs     chat-file rendering, neutralisation, batching
+├── import.rs       import protocol against the ImportApi trait
+├── telegram.rs     grammers integration: login, chat selection, uploads
+└── sanitize.rs     text, name and terminal sanitising
+tests/pipeline.rs   end-to-end tests on synthetic exports
+```
+
+Contributions are welcome. Tests must use **synthetic exports only**; never
+commit real chat data.
+
+## License
+
+[MIT](LICENSE) © 2026 Dia Hidvegi
+
+## Acknowledgements
+
+- [grammers](https://codeberg.org/Lonami/grammers) for the MTProto client.
+- [scraper](https://github.com/rust-scraper/scraper) /
+  [html5ever](https://github.com/servo/html5ever) for HTML parsing.
+
+---
+
+<sub>t-gram is an independent project. It is not affiliated with or endorsed by
+Telegram. Use your own API credentials and follow the
+<a href="https://core.telegram.org/api/terms">Telegram API Terms of Service</a>.</sub>
