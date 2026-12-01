@@ -13,6 +13,9 @@ use clap::{Args, Parser, Subcommand};
 use futures_util::FutureExt;
 use zeroize::Zeroizing;
 
+mod notice;
+
+use notice::Warning;
 use t_gram::export;
 use t_gram::import::{self, ImportApi, Progress};
 use t_gram::model::MediaKind;
@@ -78,17 +81,20 @@ struct ExportArgs {
     /// The folder Telegram Desktop created (contains messages.html or result.json).
     export_dir: PathBuf,
     /// Time zone for the timestamps in the generated chat file, e.g. +01:00.
-    /// Default +00:00. Only change this if a trial import shows shifted times.
+    /// Default: this computer's time zone (Telegram reads the times as your
+    /// local time). Only change this if a trial import shows shifted times.
     #[arg(long, value_name = "+HH:MM", allow_hyphen_values = true)]
     utc_offset: Option<String>,
     /// Only use the first N messages (for a trial import into a test group).
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
-    /// Large chats are imported in batches: at most this many messages per batch.
+    /// Split large chats into several imports of at most N messages each.
+    /// Raise it to import a large chat in one go (see the warnings shown
+    /// when a chat is split).
     #[arg(long, value_name = "N", default_value_t = 10_000)]
     batch_messages: usize,
-    /// At most this many megabytes of media per batch (a single larger file
-    /// gets a batch of its own).
+    /// At most this many megabytes of media per import (a single larger file
+    /// gets an import of its own).
     #[arg(long, value_name = "MB", default_value_t = 2048)]
     batch_media_mb: u64,
     /// Don't start replies with a quote line ("↪ Name: …") showing the
@@ -344,7 +350,11 @@ fn print_summary(prepared: &Prepared) {
             println!("  - …");
         }
     }
-    print_unusual_media(plan);
+    let warnings = plan_warnings(plan, 1);
+    if !warnings.is_empty() {
+        println!();
+        print!("{}", notice::render("Check before importing", &warnings));
+    }
 }
 
 /// How a planned media file will appear in Telegram.
@@ -794,22 +804,93 @@ fn unusual_media(plan: &ImportPlan) -> Vec<String> {
         .collect()
 }
 
-fn print_unusual_media(plan: &ImportPlan) {
+/// Warnings that follow from the export alone (shown by `inspect` and
+/// before importing).
+fn plan_warnings(plan: &ImportPlan, start: usize) -> Vec<Warning> {
+    let mut warnings = Vec::new();
+    let parts = plan.batches.len().saturating_sub(start - 1);
+    if parts > 1 {
+        let media_mb = plan.media_bytes().div_ceil(1024 * 1024).max(1);
+        warnings.push(
+            Warning::new(format!("This chat is split into {parts} separate imports"))
+                .lead(
+                    "Every import after the first goes into a chat that already has messages. \
+                     In a test, a second import into the same chat got today's date instead of \
+                     the original dates.",
+                )
+                .tail(format!(
+                    "To import it in one go, add --batch-messages {} --batch-media-mb {media_mb}.",
+                    plan.message_count
+                )),
+        );
+    }
     let unusual = unusual_media(plan);
-    if unusual.is_empty() {
-        return;
+    if !unusual.is_empty() {
+        let mut warning = Warning::new(format!(
+            "{} media file(s) are outside Telegram's usual media folders",
+            unusual.len()
+        ))
+        .lead("Make sure they belong to this chat:");
+        for path in unusual.iter().take(5) {
+            warning = warning.point(for_terminal(path, 60));
+        }
+        if unusual.len() > 5 {
+            warning = warning.point(format!("… and {} more", unusual.len() - 5));
+        }
+        warnings.push(warning.tail("`t-gram inspect --list-media` shows every file."));
     }
-    println!(
-        "CHECK:       {} media file(s) are outside Telegram's usual media folders. Make sure they \
-         belong to this chat (use `inspect --list-media` to see every file):",
-        unusual.len()
-    );
-    for path in unusual.iter().take(10) {
-        println!("  - {}", for_terminal(path, 120));
-    }
-    if unusual.len() > 10 {
-        println!("  - …");
-    }
+    warnings
+}
+
+/// What Telegram was seen to do to existing messages when importing into a
+/// chat that already has some.
+fn rewrite_points(warning: Warning) -> Warning {
+    warning
+        .point("their replies lose the quoted message")
+        .point("their read checkmarks reset from ✓✓ to ✓")
+        .point("on repeated imports, their dates change to the day of the import")
+        .tail(
+            "This was seen on every device and cannot be undone. Importing into an empty chat \
+             or a new group avoids it.",
+        )
+}
+
+/// Warnings about what the destination chat already contains.
+fn destination_warnings(existing: Option<ExistingHistory>, start: usize) -> Vec<Warning> {
+    let warning = match existing {
+        Some(ExistingHistory::Empty) => return Vec::new(),
+        _ if start > 1 => Warning::new(format!(
+            "Resuming at part {start}: this chat already has the earlier parts"
+        ))
+        .lead(
+            "In a test, a second import into the same chat got today's date instead of the \
+             original dates.",
+        ),
+        Some(ExistingHistory::Newer { overlapping: true }) => rewrite_points(
+            Warning::new("This chat already has messages from the same period as the export").lead(
+                "That is probably the original conversation, so those messages would appear \
+                 twice. Telegram also rewrites the existing messages that come after the \
+                 imported ones:",
+            ),
+        ),
+        Some(ExistingHistory::Newer { overlapping: false }) => rewrite_points(
+            Warning::new("This chat already has newer messages")
+                .lead("Telegram rewrites the existing messages that come after the imported ones:"),
+        ),
+        Some(ExistingHistory::OnlyOlder) => Warning::new("This chat already has older messages")
+            .lead(
+                "They are older than everything being imported. But in a test, a second import \
+                 into the same chat got today's date instead of the original dates.",
+            )
+            .tail("Importing into an empty chat or a new group avoids this."),
+        None => rewrite_points(
+            Warning::new("Could not check whether this chat is empty").lead(
+                "If it has messages, Telegram rewrites the ones that come after the imported \
+                 messages:",
+            ),
+        ),
+    };
+    vec![warning]
 }
 
 async fn import_session(
@@ -844,24 +925,20 @@ async fn import_session(
     let media_bytes: u64 = batches.iter().map(|b| b.media_bytes()).sum();
     println!("\nReady to import");
     println!(
-        "  From:  \"{}\": {messages} messages, {media} media files ({})",
-        for_terminal(title, 64),
+        "  From:  \"{}\" · {messages} messages · {media} media files ({})",
+        for_terminal(title, 48),
         human_bytes(media_bytes)
     );
     println!("  Into:  {}", describe_target(&target));
-    if batches.len() > 1 || start > 1 {
-        println!(
-            "  How:   batches {start} to {total}, one after another. Between batches Telegram may \
-             ask to wait until the previous one is processed; the tool waits automatically."
-        );
+    for line in notice::wrap(
+        &for_terminal(&confirm_text, 1000),
+        notice::WIDTH,
+        "  Telegram says: ",
+        "                 ",
+    ) {
+        println!("{line}");
     }
-    if !names_look_related(title, &target.name) {
-        println!(
-            "  NOTE:  the export's chat name and the destination's name have no word in common. \
-             Is this the right chat?"
-        );
-    }
-    print_unusual_media(plan);
+
     let period = (
         batches.first().and_then(|b| b.first),
         batches.last().and_then(|b| b.last),
@@ -877,44 +954,51 @@ async fn import_session(
         .ok(),
         _ => None,
     };
-    let confirm_word = match existing {
-        Some(ExistingHistory::Empty) => "IMPORT",
-        Some(ExistingHistory::OnlyOlder) => {
-            println!(
-                "  Note:  this chat already has older messages; the import is added after them."
-            );
-            "IMPORT"
-        }
-        Some(ExistingHistory::Newer { overlapping }) => {
-            println!(
-                "  WARNING: this chat already has messages from after the start of this import{}. \
-                 Telegram re-files those existing messages behind the imported ones: on every \
-                 device, their replies lose the quoted message and their read checkmarks reset \
-                 to ✓. This cannot be repaired afterwards. Safer: import into an empty chat or a \
-                 new group.",
-                if overlapping {
-                    ", including the export's own period (likely the original conversation, \
-                     which would also be duplicated)"
-                } else {
-                    ""
-                }
-            );
-            "IMPORT ANYWAY"
-        }
-        None => {
-            println!(
-                "  WARNING: could not check whether this chat already has messages. If it does, \
-                 Telegram re-files them behind the imported ones and their replies lose the \
-                 quoted message."
-            );
-            "IMPORT ANYWAY"
-        }
+    let mut warnings = destination_warnings(existing, start);
+    if !names_look_related(title, &target.name) {
+        warnings.push(
+            Warning::new("The names don't match")
+                .lead(format!(
+                    "The export is called \"{}\", the destination \"{}\".",
+                    for_terminal(title, 48),
+                    for_terminal(&target.name, 48)
+                ))
+                .tail("Make sure this is the right chat."),
+        );
+    }
+    if matches!(target.kind, TargetKind::PrivateChat { .. }) && plan.senders.len() < 2 {
+        warnings.push(
+            Warning::new("All messages being imported are from one person")
+                .lead(
+                    "Telegram works out which side each message belongs on from the sender \
+                     names. With only one name, a test import put the user's own message on the \
+                     other person's side.",
+                )
+                .tail("Include messages from both of you (for a trial, raise --limit)."),
+        );
+    }
+    warnings.extend(plan_warnings(plan, start));
+
+    println!();
+    let confirm_word = if warnings.is_empty() {
+        "IMPORT"
+    } else {
+        print!(
+            "{}",
+            notice::render("Please read before importing", &warnings)
+        );
+        println!();
+        "IMPORT ANYWAY"
     };
-    println!("  Telegram says: {}", for_terminal(&confirm_text, 1000));
-    println!(
-        "\nThe imported messages will be visible to everyone in that chat. An import cannot be \
-         undone automatically (the messages can be deleted afterwards)."
-    );
+    for line in notice::wrap(
+        "The imported messages will be visible to everyone in that chat. An import cannot be \
+         undone automatically (the messages can be deleted afterwards).",
+        notice::WIDTH,
+        "",
+        "",
+    ) {
+        println!("{line}");
+    }
     let answer = ask(&format!(
         "Type {confirm_word} to start (anything else cancels): "
     ))
@@ -1032,6 +1116,34 @@ mod tests {
         assert_eq!(permission_hint(&error).is_some(), cfg!(target_os = "macos"));
         let other = anyhow::Error::new(io::Error::from_raw_os_error(libc::ENOENT));
         assert!(permission_hint(&other).is_none());
+    }
+
+    #[test]
+    fn destination_warnings_render_within_width() {
+        use unicode_width::UnicodeWidthStr;
+        for existing in [
+            None,
+            Some(ExistingHistory::OnlyOlder),
+            Some(ExistingHistory::Newer { overlapping: false }),
+            Some(ExistingHistory::Newer { overlapping: true }),
+        ] {
+            let block = notice::render(
+                "Please read before importing",
+                &destination_warnings(existing, 1),
+            );
+            assert!(block.lines().all(|l| l.width() <= notice::WIDTH), "{block}");
+        }
+        assert!(destination_warnings(Some(ExistingHistory::Empty), 1).is_empty());
+        if std::env::var_os("SHOW_WARNINGS").is_some() {
+            let mut all =
+                destination_warnings(Some(ExistingHistory::Newer { overlapping: true }), 1);
+            all.push(
+                Warning::new("All messages being imported are from one person")
+                    .lead("Telegram works out which side each message belongs on from the sender names. With only one name, a test import put the user's own message on the other person's side.")
+                    .tail("Include messages from both of you (for a trial, raise --limit)."),
+            );
+            println!("{}", notice::render("Please read before importing", &all));
+        }
     }
 
     #[test]

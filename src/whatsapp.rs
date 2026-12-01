@@ -27,12 +27,12 @@
 //!
 //! # Batching
 //!
-//! Telegram does not document how large a single import may be, and an
-//! import that fails half-way has to be started over. Large chats are
-//! therefore split into [`Batch`]es: each one is a complete, independent
-//! import (its own chat file and media), imported oldest-first. Splitting is
-//! deterministic, so an interrupted run can resume at a given batch without
-//! importing earlier batches twice.
+//! Large chats are split into [`Batch`]es, each a complete, independent
+//! import (its own chat file and media), imported oldest-first,
+//! deterministically so an interrupted run can resume. Note that every
+//! import after the first goes into a chat that is no longer empty, and
+//! Telegram was seen to give such an import today's date; callers should
+//! tell the user.
 
 use std::collections::BTreeMap;
 use std::io::Read;

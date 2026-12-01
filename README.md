@@ -58,9 +58,11 @@ Nothing was sent anywhere. Use `t-gram import` to import.
   labelled as imported.
 - 💬 **Replies keep their context.** Each reply starts with a quote line
   (`↪ Name: start of the message…`) built from the reply links in the export.
-- 📦 **No size limit.** Large chats are imported in resumable batches. The tool
-  waits automatically while Telegram processes each one and retries temporary
-  failures.
+- 📦 **No size limit.** Large chats are split into separate imports, and
+  temporary failures are retried before anything becomes visible.
+- 🧱 **Clear warnings before anything risky.** t-gram checks the destination
+  chat and explains, before you confirm, what Telegram will do to messages
+  already in it (see the [FAQ](#faq)).
 - 🔍 **Offline preview.** `inspect` shows exactly what would be imported, without
   logging in or sending anything.
 - 🛡️ **Built for untrusted input.**
@@ -123,16 +125,18 @@ t-gram inspect ChatExport_2024-11-17 --list-media
 ### 4. Do a trial import
 
 Create a new, empty group and import a few messages into it, to check the
-dates, senders and media:
+dates, senders and media. Pick a `--limit` that includes messages from both
+people:
 
 ```sh
 t-gram import ChatExport_2024-11-17 --limit 20
 ```
 
 > [!WARNING]
-> Don't test in a chat that has newer messages, such as the original
-> conversation. Telegram re-files those messages, and their replies lose the
-> quoted message, irreversibly (see the [FAQ](#faq)).
+> Prefer an **empty** chat. Importing into a chat that already has messages,
+> such as the original conversation, irreversibly changes those messages:
+> their replies, read checkmarks and even their dates (see the [FAQ](#faq)).
+> t-gram shows a warning and asks you to type `IMPORT ANYWAY` first.
 
 ### 5. Import
 
@@ -143,9 +147,10 @@ t-gram import ChatExport_2024-11-17 --to @bob   # or by public username
 
 You log in with your phone number, the login code and your two-step
 verification password if you have one. Then you choose the destination,
-review Telegram's own confirmation text, and type `IMPORT`. If the destination
-already holds messages dated after the start of the import, t-gram warns you
-and asks for `IMPORT ANYWAY` instead.
+review Telegram's own confirmation text, and type `IMPORT`. If anything looks
+risky, t-gram lists it in a "Please read before importing" block and asks for
+`IMPORT ANYWAY` instead. Examples: the chat already has messages, the import
+is split, or a private-chat import contains only one person's messages.
 
 > [!NOTE]
 > Telegram allows imports into **private chats with a mutual contact** (you
@@ -219,6 +224,13 @@ most 10,000 messages, 2 GB of media and 64 MB of text.
 - **Resumable.** If a run still stops, the tool tells you which batches are
   done and prints the command to continue, for example `--start-batch 4`.
 
+> [!CAUTION]
+> Every batch after the first goes into a chat that already has messages. In a
+> test, a second import into the same chat got **today's date** instead of the
+> original dates. When a chat would be split, t-gram warns you and prints the
+> options that import it in one go instead, for example
+> `--batch-messages 25000 --batch-media-mb 6000`.
+
 The only limit batching can't remove is Telegram's own **2000 MB per file**.
 Such files are imported as a short note, and `inspect` counts them before
 anything is uploaded.
@@ -235,7 +247,7 @@ its input as untrusted and its credentials as secret.
 | The login session gets stolen | The session lives only in memory. The tool always logs out (`auth.logOut`) on success, errors, Ctrl-C, SIGTERM, a closed terminal, and library panics. |
 | Credentials get exposed | The 2FA password and API hash are read without echo and held in self-wiping buffers. The password is verified with SRP, never sent. Credentials are never accepted as command-line arguments. |
 | Escape sequences in names or messages hijack your terminal | Everything printed is stripped of control, bidi and zero-width characters, and capped by display width. |
-| The chat goes into the wrong destination, or on top of the original | The destination is shown with its ID (and phone for contacts), alongside Telegram's confirmation text and a name-mismatch warning. If it already holds newer messages, which Telegram would re-file, you must type `IMPORT ANYWAY`. Nothing is sent before you confirm. |
+| The chat goes into the wrong destination, or on top of existing messages | The destination is shown with its ID (and phone for contacts), alongside Telegram's confirmation text. Warnings cover a name mismatch and existing messages Telegram would rewrite, and any warning requires typing `IMPORT ANYWAY`. Nothing is sent before you confirm. |
 | A hostile export exhausts memory or CPU | HTML is pre-scanned for absurd nesting before parsing. JSON is streamed with a byte budget per message. Every traversal and total are bounded. |
 | Malformed input crashes the tool | The crate forbids `unsafe`, and outside tests it denies `unwrap`, `expect`, `panic!` and unchecked indexing. Media headers are read by bounds-checked parsers. |
 
@@ -264,7 +276,7 @@ t-gram import  <EXPORT_DIR> [OPTIONS]   Log in and import
 | `--start-batch <N>` | import | Resume an interrupted import at batch `N` |
 | `--limit <N>` | both | Use only the first `N` messages (trial runs) |
 | `--utc-offset <+HH:MM>` | both | Time zone the timestamps are written in (default: your computer's time zone) |
-| `--batch-messages <N>` | both | Messages per batch (default 10000) |
+| `--batch-messages <N>` | both | Messages per batch (default 10000; raise it to import in one go) |
 | `--batch-media-mb <MB>` | both | Megabytes of media per batch (default 2048) |
 | `--no-reply-quotes` | both | Don't start replies with a quote line of the message they answer |
 
@@ -318,21 +330,32 @@ your Telegram account was used in a different time zone, re-run with
 </details>
 
 <details>
-<summary><b>After importing, replies in my existing messages show "Deleted message".</b></summary>
+<summary><b>What happens to messages already in the chat?</b></summary>
 
-This is how Telegram handles an import into a chat that already has newer
-messages. It files the imported (older) messages before them and re-files the
-existing ones behind. On every device, those existing messages lose their
-reply links ("Deleted message", or no quote at all) and their read checkmarks
-reset to ✓. Their text and media are untouched. As far as we know, this cannot
-be repaired afterwards. t-gram never edits or deletes messages: besides login
-and import, it only lists your chats and reads message dates for the check
-below.
+Importing into a chat that already has messages was tested, and on every
+device Telegram rewrote the existing messages that come after the imported
+ones:
 
-To avoid it, import into an empty chat (for example after the original was
-deleted) or into a new group. t-gram checks the destination first: if it holds
-messages dated after the start of the import, it explains this and asks you to
-type `IMPORT ANYWAY`.
+- their replies lost the quoted message ("Deleted message", or no quote at
+  all);
+- their read checkmarks reset from ✓✓ to ✓;
+- on a repeated import, their dates changed to the day of the import. So did
+  the dates of the newly imported messages.
+
+Their text and media stay, but none of this can be repaired afterwards. t-gram
+never edits or deletes messages; this is Telegram's server rewriting the chat.
+That is why t-gram checks the destination first. If the chat has messages, it
+explains this and asks you to type `IMPORT ANYWAY`.
+</details>
+
+<details>
+<summary><b>My own message appeared on the other person's side.</b></summary>
+
+In private chats Telegram decides the sides from the sender names in the
+import. When an import contained only one person's messages, Telegram put the
+user's own message on the other side. Make sure an import, including a trial
+with `--limit`, contains messages from both of you. t-gram warns when it
+doesn't.
 </details>
 
 <details>

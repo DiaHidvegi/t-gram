@@ -343,7 +343,8 @@ const DIALOG_PAGE: i32 = 100;
 const MAX_DIALOG_PAGES: usize = 100;
 
 /// List chats you could import into: private chats and supergroups where
-/// you can change group info (main list and archive).
+/// you can change group info (main list and archive), followed by contacts
+/// you have no chat with (for example after clearing it).
 pub async fn list_targets(connection: &Connection) -> Result<TargetList, ApiError> {
     let client = connection.client();
     let mut order: Vec<tl::enums::Peer> = Vec::new();
@@ -451,6 +452,25 @@ pub async fn list_targets(connection: &Connection) -> Result<TargetList, ApiErro
             }
             tl::enums::Peer::Chat(_) => list.skipped_basic_groups += 1,
         }
+    }
+
+    // A cleared or never-used private chat is not in the chat list, but its
+    // contact is a valid destination (private imports need a mutual contact
+    // anyway), so add contacts that are not listed yet, sorted by name.
+    if let Ok(tl::enums::contacts::Contacts::Contacts(contacts)) = client
+        .invoke(&tl::functions::contacts::GetContacts { hash: 0 })
+        .await
+    {
+        let mut extra: Vec<Target> = contacts
+            .users
+            .iter()
+            .filter_map(|u| match u {
+                tl::enums::User::User(u) if !seen.contains(&(0, u.id)) => user_target(u),
+                _ => None,
+            })
+            .collect();
+        extra.sort_by_key(|t| t.name.to_lowercase());
+        list.targets.extend(extra);
     }
     Ok(list)
 }
