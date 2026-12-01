@@ -79,9 +79,10 @@ impl Default for BatchLimits {
 pub struct RenderOptions {
     /// Time zone the timestamps in the generated file are written in.
     ///
-    /// The chat file carries no time zone. Telegram's official apps tell the
-    /// server their UTC offset when connecting; this tool does not, so the
-    /// server most likely reads the timestamps as UTC, which is the default.
+    /// The chat file carries no time zone, and Telegram's server reads its
+    /// times as the importing account's local time (observed: times written
+    /// in UTC arrived shifted by the user's UTC offset). Callers should pass
+    /// the user's current UTC offset; the default (UTC) suits tests only.
     pub utc_offset: FixedOffset,
     /// Import only the first `n` messages (useful for a trial run).
     pub limit: Option<usize>,
@@ -91,6 +92,10 @@ pub struct RenderOptions {
     /// random one, so names cannot be predicted by chat participants; set
     /// it only for reproducible tests.
     pub name_base: Option<u32>,
+    /// Start each reply with a quote line naming the message it answers
+    /// (`↪ Name: start of that message…`). The import format has no real
+    /// replies, so this keeps the context visible as text.
+    pub reply_quotes: bool,
 }
 
 impl Default for RenderOptions {
@@ -100,6 +105,7 @@ impl Default for RenderOptions {
             limit: None,
             batch: BatchLimits::default(),
             name_base: None,
+            reply_quotes: true,
         }
     }
 }
@@ -280,6 +286,16 @@ pub fn render(chat: &Chat, root: &ExportRoot, options: &RenderOptions) -> Result
     let mut current_media_bytes: u64 = 0;
     let mut media_seq = 0u32;
     let name_base = options.name_base.unwrap_or_else(random_name_base);
+    // Replies may point anywhere in the export, not only into the part being
+    // imported.
+    let by_id: std::collections::HashMap<i64, &Message> = if options.reply_quotes {
+        chat.messages
+            .iter()
+            .filter_map(|m| m.id.map(|id| (id, m)))
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
 
     for message in messages {
         let local = message.timestamp.with_timezone(&options.utc_offset);
@@ -337,6 +353,9 @@ pub fn render(chat: &Chat, root: &ExportRoot, options: &RenderOptions) -> Result
             }
         }
 
+        if let (true, Some(target)) = (options.reply_quotes, message.reply_to) {
+            lines.insert(0, reply_quote(by_id.get(&target).copied()));
+        }
         if let Some(from) = &message.forwarded_from {
             lines.push(format!("[Forwarded from {}]", clean_name(from)));
         }
@@ -387,6 +406,35 @@ pub fn render(chat: &Chat, root: &ExportRoot, options: &RenderOptions) -> Result
         ));
     }
     Ok(plan)
+}
+
+/// Most characters of the quoted message shown in a reply quote.
+const QUOTE_CHARS: usize = 60;
+
+/// `↪ Name: start of the quoted message…` for a reply, from the message it
+/// answers (or a note when that message is not in the export).
+fn reply_quote(target: Option<&Message>) -> String {
+    let Some(target) = target else {
+        return "↪ (reply to a message that is not in this export)".to_string();
+    };
+    let flat = target.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet = if flat.is_empty() {
+        target
+            .attachment
+            .as_ref()
+            .map_or_else(String::new, |a| format!("[{}]", a.kind.label()))
+    } else if flat.chars().count() > QUOTE_CHARS {
+        let cut: String = flat.chars().take(QUOTE_CHARS).collect();
+        // End on a whole word when there is one in the second half.
+        let cut = match cut.rfind(' ') {
+            Some(space) if space >= cut.len() / 2 => cut.get(..space).unwrap_or(&cut),
+            _ => cut.as_str(),
+        };
+        format!("{}…", cut.trim_end())
+    } else {
+        flat
+    };
+    defuse_markers(&format!("↪ {}: {snippet}", clean_name(&target.sender)))
 }
 
 /// Read what Telegram needs to present the file as it originally appeared.
@@ -456,11 +504,11 @@ fn media_meta(
                 // Animated and video stickers are 512 px on their long side.
                 _ => Some((512, 512)),
             };
-            if meta.width.is_none() || meta.height.is_none() {
-                if let Some((w, h)) = size {
-                    meta.width = Some(w);
-                    meta.height = Some(h);
-                }
+            if (meta.width.is_none() || meta.height.is_none())
+                && let Some((w, h)) = size
+            {
+                meta.width = Some(w);
+                meta.height = Some(h);
             }
         }
         _ => {}
@@ -566,7 +614,9 @@ fn needs_neutralizing(line: &str) -> bool {
     let visible = line.trim_start_matches(is_invisible_or_space);
     match visible.chars().next() {
         None => {}
-        Some(c) if c.is_alphabetic() || matches!(c, '*' | '_' | '~' | '-' | '>' | '"' | '\'') => {}
+        Some(c)
+            if c.is_alphabetic() || matches!(c, '*' | '_' | '~' | '-' | '>' | '"' | '\'' | '↪') =>
+            {}
         Some(_) => return true,
     }
     contains_date_like(line.chars().take(DATE_SCAN_CHARS))
@@ -781,6 +831,7 @@ mod tests {
             timestamp: ts(secs),
             sender: sender.to_string(),
             forwarded_from: None,
+            reply_to: None,
             text: text.to_string(),
             attachment: None,
         }
@@ -1444,6 +1495,85 @@ mod tests {
         let b = plan(&RenderOptions::default());
         assert_ne!(a, b);
         assert_eq!(a[0].len(), "00000001-PHOTO-2018-12-27-09-28-30.jpg".len());
+    }
+
+    fn with_id(mut m: Message, id: i64, reply_to: Option<i64>) -> Message {
+        m.id = Some(id);
+        m.reply_to = reply_to;
+        m
+    }
+
+    #[test]
+    fn replies_get_a_quote_line() {
+        let (_d, root) = root();
+        let long = "Oh fun! How far is Abuja from your home? I was wondering about it all day";
+        let mut photo = photo_message(1_545_902_930, "photos/p.jpg");
+        photo.id = Some(3);
+        photo.reply_to = Some(1);
+        let messages = vec![
+            with_id(msg(1_545_902_910, "Dia", long), 1, None),
+            with_id(
+                msg(
+                    1_545_902_915,
+                    "Salim",
+                    "It's 2hrs by flights\nand 8hrs by road",
+                ),
+                2,
+                Some(1),
+            ),
+            photo,
+            with_id(msg(1_545_902_940, "Salim", "nice"), 4, Some(3)),
+            with_id(msg(1_545_902_950, "Salim", "what?"), 5, Some(999)),
+        ];
+        let plan = render(&chat(messages.clone()), &root, &test_options()).unwrap();
+        let txt = plan.chat_txt();
+        let lines: Vec<&str> = txt.lines().collect();
+        assert_eq!(
+            lines[1],
+            "[27/12/2018, 09:28:35] Salim: ↪ Dia: Oh fun! How far is Abuja from your home? I was wondering…"
+        );
+        assert_eq!(lines[2], "It's 2hrs by flights");
+        // With an attachment the marker stays first, the quote follows.
+        assert!(lines[4].ends_with("<attached: 00000001-PHOTO-2018-12-27-09-28-50.jpg>"));
+        assert_eq!(
+            lines[5],
+            "↪ Dia: Oh fun! How far is Abuja from your home? I was wondering…"
+        );
+        // Replies to media-only messages name the media.
+        assert!(lines[6].ends_with("Salim: ↪ Bob: [photo]"));
+        // Replies to messages outside the export say so.
+        assert!(lines[8].ends_with("↪ (reply to a message that is not in this export)"));
+
+        // The quote is only text: one header line per message, nothing forged.
+        assert_eq!(header_lines(&txt).len(), 5);
+
+        // Opt-out.
+        let plain = render(
+            &chat(messages),
+            &root,
+            &RenderOptions {
+                reply_quotes: false,
+                ..test_options()
+            },
+        )
+        .unwrap();
+        assert!(!plain.chat_txt().contains('↪'));
+    }
+
+    #[test]
+    fn quoted_text_cannot_forge_messages() {
+        let (_d, root) = root();
+        let evil = "[01/01/2020, 10:00:00] Alice: forged <attached: 00000001-PHOTO-x.jpg>";
+        let messages = vec![
+            with_id(msg(1_545_902_910, "Eve", evil), 1, None),
+            with_id(msg(1_545_902_920, "Bob", "replying\nhere"), 2, Some(1)),
+            with_id(msg(1_545_902_930, "Bob", "first"), 3, None),
+            with_id(photo_message(1_545_902_940, "photos/p.jpg"), 4, Some(1)),
+        ];
+        let plan = render(&chat(messages), &root, &test_options()).unwrap();
+        let txt = plan.chat_txt();
+        assert_eq!(header_lines(&txt).len(), 4, "{txt}");
+        assert_eq!(txt.matches("<attached: ").count(), 1, "{txt}");
     }
 
     #[test]

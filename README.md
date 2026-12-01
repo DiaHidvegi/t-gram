@@ -56,6 +56,8 @@ Nothing was sent anywhere. Use `t-gram import` to import.
   were. See the [full table](#media-fidelity).
 - 🕰️ **Original timestamps.** Messages appear at the time they were sent,
   labelled as imported.
+- 💬 **Replies keep their context.** Each reply starts with a quote line
+  (`↪ Name: start of the message…`) built from the reply links in the export.
 - 📦 **No size limit.** Large chats are imported in resumable batches. The tool
   waits automatically while Telegram processes each one and retries temporary
   failures.
@@ -84,8 +86,15 @@ Or build from source:
 ```sh
 git clone https://github.com/DiaHidvegi/t-gram
 cd t-gram
-cargo build --release        # binary: target/release/t-gram
+cargo install --path .       # installs the `t-gram` command into ~/.cargo/bin
 ```
+
+Both put `t-gram` on your PATH. If you would rather not install it, use
+`cargo build --release` and run `./target/release/t-gram` instead.
+
+> [!TIP]
+> `command not found: cargo` right after installing Rust? Open a new terminal,
+> or run `source "$HOME/.cargo/env"` in the current one.
 
 You need [Rust](https://rustup.rs) 1.100 or newer. The tool is
 developed and tested on macOS. Linux should work too.
@@ -101,6 +110,10 @@ hash.
 In **Telegram Desktop**: open the chat → ⋮ → **Export chat history**. Choose
 HTML or JSON, and tick the media types you want to bring back.
 
+Telegram Desktop creates a folder such as `ChatExport_2024-11-17`, containing
+`messages.html` (or `result.json`) and folders like `photos/`. The commands
+below take **the path to that folder**.
+
 ### 3. Preview offline
 
 ```sh
@@ -109,12 +122,17 @@ t-gram inspect ChatExport_2024-11-17 --list-media
 
 ### 4. Do a trial import
 
-Create a throwaway group and import a few messages into it, to check the
+Create a new, empty group and import a few messages into it, to check the
 dates, senders and media:
 
 ```sh
 t-gram import ChatExport_2024-11-17 --limit 20
 ```
+
+> [!WARNING]
+> Don't test in a chat that has newer messages, such as the original
+> conversation. Telegram re-files those messages, and their replies lose the
+> quoted message, irreversibly (see the [FAQ](#faq)).
 
 ### 5. Import
 
@@ -125,7 +143,9 @@ t-gram import ChatExport_2024-11-17 --to @bob   # or by public username
 
 You log in with your phone number, the login code and your two-step
 verification password if you have one. Then you choose the destination,
-review Telegram's own confirmation text, and type `IMPORT`.
+review Telegram's own confirmation text, and type `IMPORT`. If the destination
+already holds messages dated after the start of the import, t-gram warns you
+and asks for `IMPORT ANYWAY` instead.
 
 > [!NOTE]
 > Telegram allows imports into **private chats with a mutual contact** (you
@@ -169,6 +189,18 @@ flowchart LR
 | Music | Music with title, performer and duration |
 | File | File under its original name, kept a file even if it is an image |
 
+**Replies.** Telegram's import has no concept of replies, and a reply can't be
+added to a message afterwards. So t-gram uses the reply links stored in the
+export to start each reply with a quote line:
+
+```text
+↪ Bob: Oh fun! How far is Abuja from your home?
+It's 2 hours by plane and 8 by road
+```
+
+It isn't a tappable preview, but it shows what was answered. Use
+`--no-reply-quotes` to leave it out.
+
 If Telegram rejects a detail for one file, that file is retried in simpler
 form: first without its preview, then as a plain file. One odd file can't
 block the import, and each fallback is reported.
@@ -203,7 +235,7 @@ its input as untrusted and its credentials as secret.
 | The login session gets stolen | The session lives only in memory. The tool always logs out (`auth.logOut`) on success, errors, Ctrl-C, SIGTERM, a closed terminal, and library panics. |
 | Credentials get exposed | The 2FA password and API hash are read without echo and held in self-wiping buffers. The password is verified with SRP, never sent. Credentials are never accepted as command-line arguments. |
 | Escape sequences in names or messages hijack your terminal | Everything printed is stripped of control, bidi and zero-width characters, and capped by display width. |
-| The chat goes into the wrong destination | The destination is shown with its ID (and phone for contacts), alongside Telegram's confirmation text and a name-mismatch warning. Nothing is sent before you type `IMPORT`. |
+| The chat goes into the wrong destination, or on top of the original | The destination is shown with its ID (and phone for contacts), alongside Telegram's confirmation text and a name-mismatch warning. If it already holds newer messages, which Telegram would re-file, you must type `IMPORT ANYWAY`. Nothing is sent before you confirm. |
 | A hostile export exhausts memory or CPU | HTML is pre-scanned for absurd nesting before parsing. JSON is streamed with a byte budget per message. Every traversal and total are bounded. |
 | Malformed input crashes the tool | The crate forbids `unsafe`, and outside tests it denies `unwrap`, `expect`, `panic!` and unchecked indexing. Media headers are read by bounds-checked parsers. |
 
@@ -220,6 +252,10 @@ t-gram inspect <EXPORT_DIR> [OPTIONS]   Preview offline; sends nothing
 t-gram import  <EXPORT_DIR> [OPTIONS]   Log in and import
 ```
 
+`<EXPORT_DIR>` is the folder Telegram Desktop created, e.g.
+`~/Downloads/Telegram Desktop/ChatExport_2024-11-17`. Pass the folder, not the
+`messages.html` file inside it. Quote the path if it contains spaces.
+
 | Option | Applies to | Description |
 | --- | --- | --- |
 | `--list-media` | inspect | List every media file and how it will appear |
@@ -227,9 +263,10 @@ t-gram import  <EXPORT_DIR> [OPTIONS]   Log in and import
 | `--to <@USERNAME>` | import | Destination by public username (otherwise you pick from your chats) |
 | `--start-batch <N>` | import | Resume an interrupted import at batch `N` |
 | `--limit <N>` | both | Use only the first `N` messages (trial runs) |
-| `--utc-offset <+HH:MM>` | both | Time zone the timestamps are written in (default UTC) |
+| `--utc-offset <+HH:MM>` | both | Time zone the timestamps are written in (default: your computer's time zone) |
 | `--batch-messages <N>` | both | Messages per batch (default 10000) |
 | `--batch-media-mb <MB>` | both | Megabytes of media per batch (default 2048) |
+| `--no-reply-quotes` | both | Don't start replies with a quote line of the message they answer |
 
 Credentials are prompted for. `TG_API_ID` and `TG_API_HASH` work for
 scripting, but typing them is safer.
@@ -274,9 +311,28 @@ the trial import into a throwaway group first.
 <details>
 <summary><b>The times are shifted by a few hours.</b></summary>
 
-The chat file carries no time zone. t-gram writes times in UTC, which is what
-Telegram's server is expected to assume for third-party clients. If a trial
-import shows a shift, re-run with `--utc-offset +HH:MM`.
+The chat file carries no time zone, and Telegram reads its times as your local
+time. t-gram therefore writes them in your computer's current time zone. If
+your Telegram account was used in a different time zone, re-run with
+`--utc-offset +HH:MM`.
+</details>
+
+<details>
+<summary><b>After importing, replies in my existing messages show "Deleted message".</b></summary>
+
+This is how Telegram handles an import into a chat that already has newer
+messages. It files the imported (older) messages before them and re-files the
+existing ones behind. On every device, those existing messages lose their
+reply links ("Deleted message", or no quote at all) and their read checkmarks
+reset to ✓. Their text and media are untouched. As far as we know, this cannot
+be repaired afterwards. t-gram never edits or deletes messages: besides login
+and import, it only lists your chats and reads message dates for the check
+below.
+
+To avoid it, import into an empty chat (for example after the original was
+deleted) or into a new group. t-gram checks the destination first: if it holds
+messages dated after the start of the import, it explains this and asks you to
+type `IMPORT ANYWAY`.
 </details>
 
 <details>
@@ -298,7 +354,9 @@ saved as contacts. Alternatively, import into a group.
 
 - **Voice waveforms.** Voice messages play normally but show flat bars.
 - **Sticker packs.** Stickers aren't linked to their pack.
-- **Replies, reactions, edits and text formatting.**
+- **Tappable reply previews.** Replies get a quote line instead (see
+  [Media fidelity](#media-fidelity)).
+- **Reactions, edits and text formatting.**
 - **Forwards.** They become a "[Forwarded from …]" line.
 - **Locations, contacts and polls.** They become text.
 

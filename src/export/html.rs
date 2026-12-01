@@ -290,6 +290,7 @@ fn parse_message(el: &ElementRef<'_>, state: &mut State) {
     let mut timestamp = None;
     let mut sender = None;
     let mut forwarded_from = None;
+    let mut reply_to = None;
     let mut text = String::new();
     let mut media = MediaParse::default();
 
@@ -321,6 +322,8 @@ fn parse_message(el: &ElementRef<'_>, state: &mut State) {
                     media = parse_media(&inner);
                 }
             }
+        } else if has_class(&child, "reply_to") {
+            reply_to = reply_target(&child);
         } else if has_class(&child, "text") {
             text = extract_text(&child);
         } else if has_class(&child, "media_wrap") {
@@ -359,9 +362,38 @@ fn parse_message(el: &ElementRef<'_>, state: &mut State) {
         timestamp,
         sender,
         forwarded_from,
+        reply_to,
         text,
         attachment: media.attachment,
     });
+}
+
+/// The id of the message a `div.reply_to` points at:
+/// `<a href="#go_to_message123" onclick="return GoToMessage(123)">`, or
+/// `messages2.html#go_to_message123` for a message on another page.
+fn reply_target(el: &ElementRef<'_>) -> Option<i64> {
+    let digits_after = |s: &str, marker: &str| -> Option<i64> {
+        let rest = s.get(s.find(marker)? + marker.len()..)?;
+        let digits: String = rest
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .take(18)
+            .collect();
+        digits.parse().ok()
+    };
+    el.descendent_elements()
+        .take(MAX_NODES_PER_MESSAGE)
+        .filter(|d| d.value().name() == "a")
+        .find_map(|a| {
+            a.value()
+                .attr("href")
+                .and_then(|h| digits_after(h, "go_to_message"))
+                .or_else(|| {
+                    a.value()
+                        .attr("onclick")
+                        .and_then(|o| digits_after(o, "GoToMessage("))
+                })
+        })
 }
 
 /// Extract the visible text of a `div.text`: `<br>` becomes a newline,
@@ -387,16 +419,15 @@ fn extract_text(el: &ElementRef<'_>) -> String {
                 _ => {}
             },
             Edge::Close(node) => {
-                if let Node::Element(e) = node.value() {
-                    if e.name() == "a" {
-                        if let Some((start, Some(href))) = links.pop() {
-                            let label = out.get(start..).unwrap_or("").trim();
-                            if is_external_link(&href) && !same_link(label, &href) {
-                                out.push_str(" (");
-                                out.push_str(&href);
-                                out.push(')');
-                            }
-                        }
+                if let Node::Element(e) = node.value()
+                    && e.name() == "a"
+                    && let Some((start, Some(href))) = links.pop()
+                {
+                    let label = out.get(start..).unwrap_or("").trim();
+                    if is_external_link(&href) && !same_link(label, &href) {
+                        out.push_str(" (");
+                        out.push_str(&href);
+                        out.push(')');
                     }
                 }
             }
@@ -733,6 +764,8 @@ joined text
         assert_eq!(m.timestamp.to_rfc3339(), "2018-12-27T09:28:30+00:00");
         assert_eq!(state.messages[1].sender, "Bob B's");
         assert_eq!(state.messages[1].text, "joined text");
+        assert_eq!(state.messages[0].reply_to, None);
+        assert_eq!(state.messages[1].reply_to, Some(1));
     }
 
     #[test]
@@ -959,6 +992,33 @@ joined text
         assert_eq!(a(2).duration_secs, Some(205));
         assert_eq!(a(3).kind, MediaKind::Sticker);
         assert_eq!(a(3).thumbnail, None);
+    }
+
+    #[test]
+    fn reply_targets() {
+        let reply = |inner: &str| {
+            let html = wrap(&format!(
+                r##"<div class="message default clearfix" id="message5"><div class="body">{DATE}
+<div class="from_name">Bob</div><div class="reply_to details">{inner}</div><div class="text">x</div></div></div>"##
+            ));
+            parse(&html).messages[0].reply_to
+        };
+        assert_eq!(
+            reply(
+                r##"In reply to <a href="#go_to_message18432" onclick="return GoToMessage(18432)">this message</a>"##
+            ),
+            Some(18432)
+        );
+        assert_eq!(
+            reply(r##"In reply to <a href="messages2.html#go_to_message77">this message</a>"##),
+            Some(77)
+        );
+        assert_eq!(
+            reply(r##"In reply to <a href="" onclick="return GoToMessage(9)">this message</a>"##),
+            Some(9)
+        );
+        assert_eq!(reply("In reply to a deleted message"), None);
+        assert_eq!(reply(r##"<a href="#go_to_message">x</a>"##), None);
     }
 
     #[test]

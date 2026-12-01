@@ -139,7 +139,7 @@ fn many_pages_and_batches() {
                 .to_string();
             // First message of each page names the sender, like Telegram.
             let from = if i == 0 || i % 7 == 0 {
-                Some(if id % 2 == 0 { "Bob" } else { "Alice" })
+                Some(if id.is_multiple_of(2) { "Bob" } else { "Alice" })
             } else {
                 None
             };

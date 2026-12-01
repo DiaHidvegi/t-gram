@@ -39,6 +39,8 @@ pub struct Message {
     pub sender: String,
     /// Original author if the message was forwarded.
     pub forwarded_from: Option<String>,
+    /// Export id of the message this one replies to, if it is a reply.
+    pub reply_to: Option<i64>,
     /// Message text (may be empty when there is an attachment).
     pub text: String,
     /// At most one attachment (Telegram albums are exported as separate

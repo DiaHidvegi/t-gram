@@ -389,6 +389,7 @@ struct JsonMessage {
     date_unixtime: Capped,
     from: Capped,
     forwarded_from: Capped,
+    reply_to_message_id: Capped,
     text: RichText,
     photo: Capped,
     file: Capped,
@@ -683,6 +684,11 @@ fn convert(raw: JsonMessage, state: &mut State<'_>) {
         timestamp,
         sender,
         forwarded_from: raw.forwarded_from.get().map(clean_name),
+        reply_to: raw
+            .reply_to_message_id
+            .number()
+            .filter(|n| n.fract() == 0.0)
+            .map(|n| n as i64),
         text,
         attachment,
     });
@@ -788,7 +794,7 @@ mod tests {
             {"id": 1, "type": "service", "date": "2018-12-27T10:00:00", "action": "phone_call"},
             {"id": 2, "type": "message", "date": "2018-12-27T10:28:30", "date_unixtime": "1545902910",
              "from": "Bob", "from_id": "user2", "text": "Hello"},
-            {"id": 3, "type": "message", "date_unixtime": 1545902920, "from": "Alice Example",
+            {"id": 3, "type": "message", "date_unixtime": 1545902920, "from": "Alice Example", "reply_to_message_id": 2,
              "text": ["see ", {"type": "text_link", "text": "this", "href": "https://x.org"}, {"type": "bold", "text": "!"}]},
             {"id": 4, "type": "message", "date_unixtime": "1545902930", "from": "Bob",
              "photo": "photos/photo_1@27-12-2018_10-28-50.jpg", "width": 1280, "height": 960, "text": "pic"},
@@ -799,7 +805,7 @@ mod tests {
              "file": "(File not included. Change data exporting settings to download.)", "file_name": "big.zip", "text": ""},
             {"id": 7, "type": "message", "date_unixtime": "1545902960", "from": "Bob",
              "location_information": {"latitude": 47.5, "longitude": 19.04}, "text": ""},
-            {"id": 8, "type": "message", "date_unixtime": "nonsense", "from": "Bob", "text": "no date"},
+            {"id": 8, "type": "message", "date_unixtime": "nonsense", "from": "Bob", "text": "no date", "reply_to_message_id": 2},
             {"id": 9, "type": "message", "date_unixtime": "1545902970", "from": "Bob", "text": ""},
             {"id": 10, "type": "message", "date_unixtime": "1545902980", "from": "Bob",
              "file": "video_files/v.mp4", "thumbnail": "video_files/v.mp4_thumb.jpg", "media_type": "video_file",
@@ -818,6 +824,8 @@ mod tests {
         assert_eq!(chat.messages[0].text, "Hello");
         assert_eq!(chat.messages[0].timestamp.timestamp(), 1_545_902_910);
         assert_eq!(chat.messages[1].text, "see this (https://x.org)!");
+        assert_eq!(chat.messages[0].reply_to, None);
+        assert_eq!(chat.messages[1].reply_to, Some(2));
         let photo = chat.messages[2].attachment.as_ref().unwrap();
         assert_eq!(photo.kind, MediaKind::Photo);
         assert_eq!(

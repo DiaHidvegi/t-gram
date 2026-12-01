@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{FixedOffset, Offset, Utc};
+use chrono::{FixedOffset, Local, Offset};
 use clap::{Args, Parser, Subcommand};
 use futures_util::FutureExt;
 use zeroize::Zeroizing;
@@ -19,7 +19,9 @@ use t_gram::model::MediaKind;
 use t_gram::model::{Chat, ExportFormat};
 use t_gram::safe_fs::ExportRoot;
 use t_gram::sanitize::for_terminal;
-use t_gram::telegram::{self, Connection, Prompter, Target, TargetKind, TelegramImportApi};
+use t_gram::telegram::{
+    self, Connection, ExistingHistory, Prompter, Target, TargetKind, TelegramImportApi,
+};
 use t_gram::whatsapp::{self, Batch, BatchLimits, ImportPlan, PlannedMedia, RenderOptions};
 
 #[derive(Parser)]
@@ -89,6 +91,10 @@ struct ExportArgs {
     /// gets a batch of its own).
     #[arg(long, value_name = "MB", default_value_t = 2048)]
     batch_media_mb: u64,
+    /// Don't start replies with a quote line ("↪ Name: …") showing the
+    /// message they answer. Telegram's import has no real replies.
+    #[arg(long)]
+    no_reply_quotes: bool,
 }
 
 fn main() -> ExitCode {
@@ -131,9 +137,27 @@ fn main() -> ExitCode {
                      tampered with. Nothing was uploaded."
                 );
             }
+            if let Some(hint) = permission_hint(&error) {
+                eprintln!("{hint}");
+            }
             ExitCode::FAILURE
         }
     }
+}
+
+/// Explain macOS privacy blocks ("Operation not permitted" on folders such
+/// as Downloads, Desktop or Documents), which look like a bug otherwise.
+fn permission_hint(error: &anyhow::Error) -> Option<&'static str> {
+    let blocked = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.raw_os_error() == Some(libc::EPERM))
+    });
+    (blocked && cfg!(target_os = "macos")).then_some(
+        "macOS is blocking access to this folder. Allow it in System Settings → Privacy & Security \
+         → Files & Folders for the app running this terminal (Terminal, iTerm, VS Code, …) and \
+         restart that app, or move the export to a folder outside Downloads, Desktop and Documents.",
+    )
 }
 
 struct Prepared {
@@ -151,7 +175,9 @@ fn prepare(args: &ExportArgs) -> Result<Prepared> {
                 for_terminal(text, 20)
             )
         })?,
-        None => Utc.fix(),
+        // Telegram reads the chat file's times as the importing account's
+        // local time, so write them in this computer's current time zone.
+        None => Local::now().offset().fix(),
     };
     let root = ExportRoot::open(&args.export_dir)?;
     let chat = export::load(&root)?;
@@ -168,6 +194,7 @@ fn prepare(args: &ExportArgs) -> Result<Prepared> {
             },
             // Random per run: chat participants cannot predict file names.
             name_base: None,
+            reply_quotes: !args.no_reply_quotes,
         },
     )?;
     Ok(Prepared {
@@ -232,7 +259,7 @@ fn print_summary(prepared: &Prepared) {
     );
     if let (Some(first), Some(last)) = (plan.first, plan.last) {
         println!(
-            "Period:      {} → {} (written as UTC{})",
+            "Period:      {} → {} (times written as UTC{}, your time zone)",
             first.format("%Y-%m-%d %H:%M UTC"),
             last.format("%Y-%m-%d %H:%M UTC"),
             offset
@@ -343,10 +370,10 @@ fn describe_media(media: &PlannedMedia) -> String {
         let secs = d.round() as u64;
         parts.push(format!("{}:{:02}", secs / 60, secs % 60));
     }
-    if matches!(media.kind, MediaKind::File | MediaKind::Audio) {
-        if let Some(name) = &media.meta.file_name {
-            parts.push(format!("\"{}\"", for_terminal(name, 60)));
-        }
+    if matches!(media.kind, MediaKind::File | MediaKind::Audio)
+        && let Some(name) = &media.meta.file_name
+    {
+        parts.push(format!("\"{}\"", for_terminal(name, 60)));
     }
     if media.thumbnail.is_some() {
         parts.push("with preview".to_string());
@@ -707,7 +734,10 @@ async fn choose_target(
         for (index, target) in matches.iter().enumerate() {
             println!("  [{}] {}", index + 1, describe_target(target));
         }
-        let pick = ask("Number of the destination chat (Enter = search again): ").await?;
+        let pick = ask(
+            "Type the number in [brackets] to choose that chat, or press Enter to search again: ",
+        )
+        .await?;
         if let Some(target) = pick
             .trim()
             .parse::<usize>()
@@ -832,13 +862,64 @@ async fn import_session(
         );
     }
     print_unusual_media(plan);
+    let period = (
+        batches.first().and_then(|b| b.first),
+        batches.last().and_then(|b| b.last),
+    );
+    let existing = match period {
+        (Some(first), Some(last)) => telegram::existing_history(
+            connection,
+            &target.peer,
+            first.timestamp(),
+            last.timestamp(),
+        )
+        .await
+        .ok(),
+        _ => None,
+    };
+    let confirm_word = match existing {
+        Some(ExistingHistory::Empty) => "IMPORT",
+        Some(ExistingHistory::OnlyOlder) => {
+            println!(
+                "  Note:  this chat already has older messages; the import is added after them."
+            );
+            "IMPORT"
+        }
+        Some(ExistingHistory::Newer { overlapping }) => {
+            println!(
+                "  WARNING: this chat already has messages from after the start of this import{}. \
+                 Telegram re-files those existing messages behind the imported ones: on every \
+                 device, their replies lose the quoted message and their read checkmarks reset \
+                 to ✓. This cannot be repaired afterwards. Safer: import into an empty chat or a \
+                 new group.",
+                if overlapping {
+                    ", including the export's own period (likely the original conversation, \
+                     which would also be duplicated)"
+                } else {
+                    ""
+                }
+            );
+            "IMPORT ANYWAY"
+        }
+        None => {
+            println!(
+                "  WARNING: could not check whether this chat already has messages. If it does, \
+                 Telegram re-files them behind the imported ones and their replies lose the \
+                 quoted message."
+            );
+            "IMPORT ANYWAY"
+        }
+    };
     println!("  Telegram says: {}", for_terminal(&confirm_text, 1000));
     println!(
         "\nThe imported messages will be visible to everyone in that chat. An import cannot be \
          undone automatically (the messages can be deleted afterwards)."
     );
-    let answer = ask("Type IMPORT to start (anything else cancels): ").await?;
-    if answer.trim() != "IMPORT" {
+    let answer = ask(&format!(
+        "Type {confirm_word} to start (anything else cancels): "
+    ))
+    .await?;
+    if answer.trim() != confirm_word {
         println!("Cancelled; nothing was imported.");
         return Ok(ExitCode::SUCCESS);
     }
@@ -938,6 +1019,20 @@ async fn import_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_print_once_with_a_hint_for_macos_privacy_blocks() {
+        let error = anyhow::Error::new(t_gram::Error::Io {
+            context: "cannot list export directory".to_string(),
+            source: io::Error::from_raw_os_error(libc::EPERM),
+        });
+        let text = format!("{error:#}");
+        assert_eq!(text.matches("not permitted").count(), 1, "{text}");
+        assert!(text.starts_with("cannot list export directory: "));
+        assert_eq!(permission_hint(&error).is_some(), cfg!(target_os = "macos"));
+        let other = anyhow::Error::new(io::Error::from_raw_os_error(libc::ENOENT));
+        assert!(permission_hint(&other).is_none());
+    }
 
     #[test]
     fn byte_formatting() {

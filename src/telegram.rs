@@ -443,10 +443,10 @@ pub async fn list_targets(connection: &Connection) -> Result<TargetList, ApiErro
                 }
             }
             tl::enums::Peer::Channel(p) => {
-                if let Some(tl::enums::Chat::Channel(channel)) = chats.get(&p.channel_id) {
-                    if let Some(target) = channel_target(channel, true) {
-                        list.targets.push(target);
-                    }
+                if let Some(tl::enums::Chat::Channel(channel)) = chats.get(&p.channel_id)
+                    && let Some(target) = channel_target(channel, true)
+                {
+                    list.targets.push(target);
                 }
             }
             tl::enums::Peer::Chat(_) => list.skipped_basic_groups += 1,
@@ -505,6 +505,82 @@ fn input_peer(
             _ => None,
         },
     }
+}
+
+/// What the destination chat already contains, relative to the messages
+/// about to be imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingHistory {
+    /// The chat has no messages.
+    Empty,
+    /// The chat only has messages older than everything being imported, so
+    /// the import is simply added after them.
+    OnlyOlder,
+    /// The chat has messages dated after the start of the import. Telegram
+    /// re-files them behind the imported messages; observed on all devices:
+    /// their reply previews lose the quoted message and their read
+    /// checkmarks reset. `overlapping` means some fall inside the export's
+    /// period (usually the original conversation), i.e. duplicates.
+    Newer {
+        /// Some existing messages are from the export's own period.
+        overlapping: bool,
+    },
+}
+
+/// Date (Unix seconds) of the newest message in `peer` sent before
+/// `before` (0 = now), if there is one.
+async fn newest_message_before(
+    connection: &Connection,
+    peer: &tl::enums::InputPeer,
+    before: i32,
+) -> Result<Option<i32>, ApiError> {
+    let request = tl::functions::messages::GetHistory {
+        peer: peer.clone(),
+        offset_id: 0,
+        offset_date: before,
+        add_offset: 0,
+        limit: 1,
+        max_id: 0,
+        min_id: 0,
+        hash: 0,
+    };
+    let messages = match connection
+        .client()
+        .invoke(&request)
+        .await
+        .map_err(api_error)?
+    {
+        tl::enums::messages::Messages::Messages(m) => m.messages,
+        tl::enums::messages::Messages::Slice(m) => m.messages,
+        tl::enums::messages::Messages::ChannelMessages(m) => m.messages,
+        tl::enums::messages::Messages::NotModified(_) => Vec::new(),
+    };
+    Ok(messages.iter().find_map(|m| match m {
+        tl::enums::Message::Message(m) => Some(m.date),
+        tl::enums::Message::Service(m) => Some(m.date),
+        tl::enums::Message::Empty(_) => None,
+    }))
+}
+
+/// Classify what `peer` already contains relative to an import spanning
+/// `first`..=`last` (Unix seconds). Reads only message dates.
+pub async fn existing_history(
+    connection: &Connection,
+    peer: &tl::enums::InputPeer,
+    first: i64,
+    last: i64,
+) -> Result<ExistingHistory, ApiError> {
+    let Some(newest) = newest_message_before(connection, peer, 0).await? else {
+        return Ok(ExistingHistory::Empty);
+    };
+    if i64::from(newest) < first {
+        return Ok(ExistingHistory::OnlyOlder);
+    }
+    let before = i32::try_from(last.saturating_add(1)).unwrap_or(i32::MAX);
+    let overlapping = newest_message_before(connection, peer, before)
+        .await?
+        .is_some_and(|date| i64::from(date) >= first);
+    Ok(ExistingHistory::Newer { overlapping })
 }
 
 /// Validate a public username (`@name` or `name`).

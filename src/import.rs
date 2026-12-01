@@ -848,6 +848,7 @@ mod tests {
             timestamp: Utc.timestamp_opt(secs, 0).unwrap(),
             sender: "Bob".to_string(),
             forwarded_from: None,
+            reply_to: None,
             text: "hi".to_string(),
             attachment: Some(Attachment {
                 kind: MediaKind::Photo,

@@ -47,8 +47,9 @@ pub enum Error {
     #[error("invalid option: {0}")]
     InvalidOption(String),
 
-    /// I/O error with context.
-    #[error("{context}: {source}")]
+    /// I/O error with context. The underlying error is the `source`, so
+    /// error chains print it once.
+    #[error("{context}")]
     Io {
         /// What was being done.
         context: String,

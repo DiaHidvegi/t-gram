@@ -236,11 +236,11 @@ pub fn ogg_opus_duration<R: Read + Seek>(file: &mut R, len: u64) -> Option<f64> 
     let mut end = tail.len();
     while let Some(at) = tail.get(..end)?.windows(4).rposition(|w| w == b"OggS") {
         let granule = le_i64(&tail, at + 6);
-        if tail.get(at + 4) == Some(&0) {
-            if let Some(granule) = granule.filter(|g| *g > pre_skip) {
-                let seconds = (granule - pre_skip) as f64 / 48_000.0;
-                return (seconds < 1.0e7).then_some(seconds);
-            }
+        if tail.get(at + 4) == Some(&0)
+            && let Some(granule) = granule.filter(|g| *g > pre_skip)
+        {
+            let seconds = (granule - pre_skip) as f64 / 48_000.0;
+            return (seconds < 1.0e7).then_some(seconds);
         }
         end = at;
     }

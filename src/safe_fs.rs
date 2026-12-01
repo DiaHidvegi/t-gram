@@ -182,12 +182,12 @@ impl ExportRoot {
         if let Some(found) = self.verify(rel, &components)? {
             return Ok(Some(found));
         }
-        if rel.contains('%') {
-            if let Ok(decoded) = percent_encoding::percent_decode_str(rel).decode_utf8() {
-                let decoded = decoded.into_owned();
-                let components = checked_components(&decoded)?;
-                return self.verify(&decoded, &components);
-            }
+        if rel.contains('%')
+            && let Ok(decoded) = percent_encoding::percent_decode_str(rel).decode_utf8()
+        {
+            let decoded = decoded.into_owned();
+            let components = checked_components(&decoded)?;
+            return self.verify(&decoded, &components);
         }
         Ok(None)
     }
