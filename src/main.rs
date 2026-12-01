@@ -43,6 +43,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Write a zip you share to Telegram on your phone, which then imports it.
+    /// No login or API credentials needed; nothing is sent anywhere by t-gram.
+    Pack {
+        #[command(flatten)]
+        export: ExportArgs,
+        /// Where to write the zip (must not exist yet). Default: next to the
+        /// export folder, named after it.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
     /// Check an export offline and show what would be imported. Sends nothing anywhere.
     Inspect {
         #[command(flatten)]
@@ -69,8 +79,8 @@ enum Command {
         /// search your chats and pick one.
         #[arg(long, value_name = "@USERNAME")]
         to: Option<String>,
-        /// Resume an interrupted import at this batch (1-based). Use the same
-        /// export and options as the first run so batches line up.
+        /// Resume an interrupted split import at part N (parts are numbered in
+        /// import order). Use the same export and options as the first run.
         #[arg(long, value_name = "N")]
         start_batch: Option<usize>,
     },
@@ -93,15 +103,16 @@ struct ExportArgs {
     /// Only use the first N messages (from --since on, if given).
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
-    /// Split large chats into several imports of at most N messages each.
-    /// Raise it to import a large chat in one go (see the warnings shown
-    /// when a chat is split).
-    #[arg(long, value_name = "N", default_value_t = 10_000)]
-    batch_messages: usize,
-    /// At most this many megabytes of media per import (a single larger file
-    /// gets an import of its own).
-    #[arg(long, value_name = "MB", default_value_t = 2048)]
-    batch_media_mb: u64,
+    /// Split the chat into parts of at most N messages, imported newest
+    /// part first. Off by default: each part imported after the first
+    /// changes the dates of the parts already in the chat to that day. Only
+    /// use it if Telegram refuses one big import.
+    #[arg(long, value_name = "N")]
+    batch_messages: Option<usize>,
+    /// Split the chat into parts of at most MB megabytes of media. Off by
+    /// default, for the same reason as --batch-messages.
+    #[arg(long, value_name = "MB")]
+    batch_media_mb: Option<u64>,
     /// Don't start replies with a quote line ("↪ Name: …") showing the
     /// message they answer. Telegram's import has no real replies.
     #[arg(long)]
@@ -123,6 +134,7 @@ fn main() -> ExitCode {
     };
     let result = runtime.block_on(async {
         match cli.command {
+            Command::Pack { export, out } => pack(&export, out),
             Command::Inspect {
                 export,
                 write_chat_txt,
@@ -200,8 +212,10 @@ fn prepare(args: &ExportArgs) -> Result<Prepared> {
             since: args.since.as_deref().map(parse_since).transpose()?,
             limit: args.limit,
             batch: BatchLimits {
-                max_messages: args.batch_messages,
-                max_media_bytes: args.batch_media_mb.saturating_mul(1024 * 1024),
+                max_messages: args.batch_messages.unwrap_or(usize::MAX),
+                max_media_bytes: args
+                    .batch_media_mb
+                    .map_or(u64::MAX, |mb| mb.saturating_mul(1024 * 1024)),
                 ..BatchLimits::default()
             },
             // Random per run: chat participants cannot predict file names.
@@ -277,7 +291,7 @@ fn describe_batch(batch: &Batch) -> String {
         _ => String::new(),
     };
     format!(
-        "batch {}: {} messages, {} media ({}), {}",
+        "part {}: {} messages, {} media ({}), {}",
         batch.number,
         batch.message_count,
         batch.media.len(),
@@ -361,10 +375,10 @@ fn print_summary(prepared: &Prepared) {
         );
     }
     if plan.batches.len() == 1 {
-        println!("Batches:     1 (imported in one go)");
+        println!("Parts:       1 (imported in one go)");
     } else {
         println!(
-            "Batches:     {} (imported one after another, oldest first)",
+            "Parts:       {} (imported one after another, part 1 = newest messages first)",
             plan.batches.len()
         );
         let shown: Vec<&Batch> = if plan.batches.len() <= 12 {
@@ -442,7 +456,7 @@ fn inspect(args: &ExportArgs, write_chat_txt: Option<&Path>, list_media: bool) -
         for batch in &prepared.plan.batches {
             for media in &batch.media {
                 println!(
-                    "  [batch {}] {} → {}",
+                    "  [part {}] {} → {}",
                     batch.number,
                     for_terminal(&media.file.rel_path, 80),
                     describe_media(media)
@@ -453,7 +467,7 @@ fn inspect(args: &ExportArgs, write_chat_txt: Option<&Path>, list_media: bool) -
     if let Some(path) = write_chat_txt {
         write_private_new_file(path, prepared.plan.chat_txt().as_bytes())?;
         println!(
-            "\nWrote the generated chat file to {} (all batches, readable only by you). It \
+            "\nWrote the generated chat file to {} (all parts, readable only by you). It \
              contains your messages: delete it when you are done.",
             path.display()
         );
@@ -465,6 +479,15 @@ fn inspect(args: &ExportArgs, write_chat_txt: Option<&Path>, list_media: bool) -
 /// Create `path` exclusively (fails if it exists, including as a symlink),
 /// with owner-only permissions.
 fn write_private_new_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let mut file = create_private_new_file(path)?;
+    file.write_all(contents).context("cannot write file")?;
+    file.sync_all().context("cannot write file")?;
+    Ok(())
+}
+
+/// Create `path` exclusively (fails if it exists, including as a symlink),
+/// readable only by you.
+fn create_private_new_file(path: &Path) -> Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -472,12 +495,133 @@ fn write_private_new_file(path: &Path, contents: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options
+    options
         .open(path)
-        .with_context(|| format!("cannot create {} (it must not exist yet)", path.display()))?;
-    file.write_all(contents).context("cannot write file")?;
-    file.sync_all().context("cannot write file")?;
-    Ok(())
+        .with_context(|| format!("cannot create {} (it must not exist yet)", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// Pack
+
+/// Zip file names: `<base>.zip`, or `<base> (part i of n).zip`.
+fn pack_paths(out: Option<&Path>, root: &ExportRoot, parts: usize) -> Result<Vec<PathBuf>> {
+    let base = match out {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let name = root
+                .path()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "chat".to_string());
+            root.path()
+                .parent()
+                .unwrap_or(root.path())
+                .join(format!("{name}.zip"))
+        }
+    };
+    if parts <= 1 {
+        return Ok(vec![base]);
+    }
+    let stem = base.with_extension("");
+    Ok((1..=parts)
+        .map(|i| PathBuf::from(format!("{} (part {i} of {parts}).zip", stem.display())))
+        .collect())
+}
+
+fn pack(args: &ExportArgs, out: Option<PathBuf>) -> Result<ExitCode> {
+    let prepared = prepare(args)?;
+    print_summary(&prepared);
+    let Prepared { root, plan, .. } = &prepared;
+    let paths = pack_paths(out.as_deref(), root, plan.batches.len())?;
+    if let Some(existing) = paths.iter().find(|p| p.symlink_metadata().is_ok()) {
+        bail!(
+            "{} already exists; choose another name with --out",
+            existing.display()
+        );
+    }
+
+    println!();
+    let mut largest: u64 = 0;
+    for (batch, path) in plan.batches.iter().zip(&paths) {
+        let file = create_private_new_file(path)?;
+        let written = t_gram::pack::write_zip(std::io::BufWriter::new(file), batch, root)
+            .map_err(anyhow::Error::from)
+            .and_then(|writer| {
+                writer
+                    .into_inner()
+                    .map_err(|e| anyhow!("cannot write {}: {}", path.display(), e.error()))
+            })
+            .and_then(|file| file.sync_all().map_err(anyhow::Error::from));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(path);
+            return Err(error.context(format!("cannot write {}", path.display())));
+        }
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        println!("Wrote {} ({})", path.display(), human_bytes(size));
+        largest = largest.max(size);
+    }
+
+    println!("\nTo import it, on your phone:");
+    let steps = [
+        "Get the zip onto your phone: send it to yourself in Telegram's Saved Messages and \
+         save it to your phone from there (up to 2 GB, 4 GB with Premium; delete it from \
+         Saved Messages afterwards), or copy it over a USB cable. Avoid other cloud services: \
+         the zip holds your private messages.",
+        "Open it in the Files app, tap Share, and choose Telegram.",
+        "Telegram recognises the chat history and asks which chat to import it into.",
+    ];
+    for (number, step) in steps.iter().enumerate() {
+        for line in notice::wrap(step, notice::WIDTH, &format!("  {}. ", number + 1), "     ") {
+            println!("{line}");
+        }
+    }
+    println!();
+
+    let mut warnings = Vec::new();
+    if largest > t_gram::limits::MAX_MEDIA_BYTES {
+        warnings.push(
+            Warning::new("Too large to send through Saved Messages")
+                .lead(format!(
+                    "The zip is {}, more than Telegram's 2 GB upload limit (4 GB with Premium).",
+                    human_bytes(largest)
+                ))
+                .tail("Copy it to your phone over a USB cable instead."),
+        );
+    }
+    warnings.extend([
+        Warning::new("Use an empty chat or a new group if you can").lead(
+            "In a chat that already has messages, Telegram modifies the messages dated later \
+             than the imported content: their replies lose the quoted message, read checkmarks \
+             reset, and on repeated imports their dates change.",
+        ),
+        Warning::new("Try a small zip first").lead(
+            "For example with --limit 20 into a new group. In a private chat, include messages \
+             from both people so Telegram puts them on the right sides.",
+        ),
+        Warning::new("Telegram's app decides how media is shown").lead(
+            "Photos, videos, voice messages and files import as usual. Round videos, GIFs and \
+             stickers may arrive as ordinary videos or images; `t-gram import` keeps them exact.",
+        ),
+    ]);
+    if paths.len() > 1 {
+        warnings.push(
+            Warning::new(format!(
+                "Share the {} parts in order: part 1 first",
+                paths.len()
+            ))
+            .lead(
+                "Part 1 holds the newest messages: Telegram places each import before the \
+                 messages already in the chat. Wait until each part has finished importing \
+                 before sharing the next.",
+            ),
+        );
+    }
+    warnings.push(Warning::new("The zip contains your private messages").lead(
+        "Share it only to Telegram's import (not as a message in a chat), and delete it \
+             when you are done.",
+    ));
+    print!("{}", notice::render("Before you share it", &warnings));
+    Ok(ExitCode::SUCCESS)
 }
 
 // ---------------------------------------------------------------------------
@@ -567,7 +711,7 @@ fn print_resume_hint(status: RunStatus, total: usize, start_uncertain: bool) {
         return;
     };
     let done = if batch > 1 {
-        format!("Batches 1 to {} are imported. ", batch - 1)
+        format!("Parts 1 to {} are imported. ", batch - 1)
     } else {
         String::new()
     };
@@ -581,7 +725,7 @@ fn print_resume_hint(status: RunStatus, total: usize, start_uncertain: bool) {
             "the import is complete".to_string()
         };
         eprintln!(
-            "{done}The connection ended while batch {batch} of {total} was being started, so it may \
+            "{done}The connection ended while part {batch} of {total} was being started, so it may \
              or may not have been imported. Check the chat for its messages: if they are there, \
              {next}; otherwise run the same command plus --start-batch {batch}."
         );
@@ -589,7 +733,7 @@ fn print_resume_hint(status: RunStatus, total: usize, start_uncertain: bool) {
         eprintln!("Nothing was imported. Run the same command again to start over.");
     } else {
         eprintln!(
-            "{done}Batch {batch} of {total} was not imported (nothing from it is visible). \
+            "{done}Part {batch} of {total} was not imported (nothing from it is visible). \
              Continue with the same command plus --start-batch {batch}."
         );
     }
@@ -646,7 +790,7 @@ async fn run_import(
     print_summary(&prepared);
     if start > 1 {
         println!(
-            "Resuming:    at batch {start} of {total}; batches 1 to {} are assumed to be imported \
+            "Resuming:    at part {start} of {total}; parts 1 to {} are assumed to be imported \
              already.",
             start - 1
         );
@@ -852,18 +996,18 @@ fn plan_warnings(plan: &ImportPlan, start: usize) -> Vec<Warning> {
     let mut warnings = Vec::new();
     let parts = plan.batches.len().saturating_sub(start - 1);
     if parts > 1 {
-        let media_mb = plan.media_bytes().div_ceil(1024 * 1024).max(1);
         warnings.push(
             Warning::new(format!("This chat is split into {parts} separate imports"))
                 .lead(
-                    "Every import after the first goes into a chat that already has messages. \
-                     In a test, a second import into the same chat got today's date instead of \
-                     the original dates.",
+                    "Telegram places each import before the messages already in the chat, so \
+                     t-gram imports part 1 (the newest messages) first. But each part imported \
+                     after the first changes the dates of the parts already in the chat to that \
+                     day, as seen in a test.",
                 )
-                .tail(format!(
-                    "To import it in one go, add --batch-messages {} --batch-media-mb {media_mb}.",
-                    plan.message_count
-                )),
+                .tail(
+                    "Only split if Telegram refuses one big import: leave out --batch-messages \
+                     and --batch-media-mb to import in one go.",
+                ),
         );
     }
     let unusual = unusual_media(plan);
@@ -947,7 +1091,7 @@ async fn import_session(
     } = prepared;
     let batches: Vec<&Batch> = plan.batches.iter().skip(start - 1).collect();
     let Some(first_batch) = batches.first() else {
-        bail!("no batches to import");
+        bail!("nothing to import");
     };
     let total = plan.batches.len();
     let api = TelegramImportApi::new(connection);
@@ -1071,7 +1215,7 @@ async fn import_session(
             starting: false,
         });
         let prefix = if total > 1 {
-            format!("[batch {number}/{total}] ")
+            format!("[part {number}/{total}] ")
         } else {
             String::new()
         };
@@ -1124,8 +1268,8 @@ async fn import_session(
                         starting: false,
                     });
                     println!(
-                        "{prefix}Temporary problem ({}). Nothing from this batch is visible yet; \
-                         trying the batch again (attempt {attempt} of {of}) shortly…",
+                        "{prefix}Temporary problem ({}). Nothing from this part is visible yet; \
+                         trying the part again (attempt {attempt} of {of}) shortly…",
                         for_terminal(&reason, 300)
                     );
                 }
@@ -1209,6 +1353,27 @@ mod tests {
         ] {
             assert!(parse_since(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn pack_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = dir.path().join("ChatExport_2024-11-17");
+        std::fs::create_dir(&export).unwrap();
+        let root = ExportRoot::open(&export).unwrap();
+        let parent = root.path().parent().unwrap().to_path_buf();
+        // Default: next to the export folder, named after it.
+        assert_eq!(
+            pack_paths(None, &root, 1).unwrap(),
+            [parent.join("ChatExport_2024-11-17.zip")]
+        );
+        assert_eq!(
+            pack_paths(Some(Path::new("/x/chat.zip")), &root, 2).unwrap(),
+            [
+                PathBuf::from("/x/chat (part 1 of 2).zip"),
+                PathBuf::from("/x/chat (part 2 of 2).zip")
+            ]
+        );
     }
 
     #[test]

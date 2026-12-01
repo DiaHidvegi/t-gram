@@ -167,15 +167,29 @@ fn many_pages_and_batches() {
         "pages read out of order"
     );
 
-    let plan = render(&chat, &root, &opts()).unwrap();
+    // One import by default, however large.
+    assert_eq!(render(&chat, &root, &opts()).unwrap().batches.len(), 1);
+    let plan = render(
+        &chat,
+        &root,
+        &RenderOptions {
+            batch: t_gram::whatsapp::BatchLimits {
+                max_messages: 10_000,
+                ..t_gram::whatsapp::BatchLimits::default()
+            },
+            ..opts()
+        },
+    )
+    .unwrap();
+    // Newest part first (import order).
     assert_eq!(plan.batches.len(), 2);
-    assert_eq!(plan.batches[0].message_count, 10_000);
-    assert_eq!(plan.batches[1].message_count, 2_000);
+    assert_eq!(plan.batches[0].message_count, 2_000);
+    assert_eq!(plan.batches[1].message_count, 10_000);
     let all = plan.chat_txt();
     for wanted in [1, 9_999, 10_000, 10_001, 12_000] {
         assert_eq!(all.matches(&format!(": message {wanted}\n")).count(), 1);
     }
-    assert!(plan.batches[0].last < plan.batches[1].first);
+    assert!(plan.batches[0].first > plan.batches[1].last);
 
     // A missing page is reported.
     fs::remove_file(dir.path().join("messages5.html")).unwrap();

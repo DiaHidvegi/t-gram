@@ -18,16 +18,18 @@
 
 Telegram imports chat histories from WhatsApp, LINE and KakaoTalk, but not
 from **its own exports**. t-gram fills that gap. It converts a Telegram Desktop
-export (*Export chat history*, HTML or JSON) into a format Telegram's
-[history import API](https://core.telegram.org/api/import) accepts, and
-uploads it. Messages keep their original dates, and photos, voice notes, round
-videos and stickers go back in as what they were.
+export (*Export chat history*, HTML or JSON) into a format Telegram's importer
+accepts. You can then share it to Telegram on your phone, or let t-gram upload
+it through the [history import API](https://core.telegram.org/api/import).
+Messages keep their original dates, and photos, voice notes and videos go back
+in as what they were.
 
 ## Features
 
 - 📥 **HTML and JSON exports**, including multi-page exports (`messages.html`, `messages2.html`, …).
 - 🎞️ **Media keeps its form.** Photos, videos, round videos, voice messages, GIFs, stickers, music and files.
 - 💬 **Replies keep their context**, as a quote line built from the reply links in the export.
+- 📱 **No login needed** with `pack`: you share the result to Telegram on your phone.
 - 🔍 **Offline preview.** `inspect` shows exactly what would be sent, without logging in.
 - ⚠️ **Clear warnings** before anything risky, such as importing into a chat that already has messages.
 - 🛡️ **Safe with untrusted exports.** Files are confined to the export folder, message text can't forge messages, and the session never touches the disk.
@@ -38,28 +40,52 @@ videos and stickers go back in as what they were.
 cargo install --git https://github.com/DiaHidvegi/t-gram   # needs Rust 1.100+ (rustup.rs)
 ```
 
-1. **Get API credentials** at <https://my.telegram.org> → *API development
-   tools* (an API ID and an API hash; use your own).
-2. **Export the chat** in Telegram Desktop: ⋮ → *Export chat history*, HTML or
-   JSON, tick the media you want. This creates a folder like
-   `ChatExport_2024-11-17`, which is what you pass to t-gram.
-3. **Preview** offline. Nothing is sent, and you don't need to log in:
+First, **export the chat** in Telegram Desktop: ⋮ → *Export chat history*,
+HTML or JSON, tick the media you want. This creates a folder like
+`ChatExport_2024-11-17`, which is what you pass to t-gram. Then pick one of
+two ways to import it.
+
+### Option 1: share a zip from your phone (easiest)
+
+No login or API credentials needed.
+
+1. **Pack** the export into a zip. It lands next to the export folder:
    ```sh
-   t-gram inspect ChatExport_2024-11-17 --list-media
+   t-gram pack ChatExport_2024-11-17
    ```
-4. **Import:**
-   ```sh
-   t-gram import ChatExport_2024-11-17             # pick the destination from your chats and contacts
-   t-gram import ChatExport_2024-11-17 --to @bob   # or by public username
-   ```
-   You log in (phone number, login code, 2FA password if set), pick the
-   destination, review Telegram's confirmation text and type `IMPORT`.
+2. **Get the zip onto your phone.** Either send it to yourself in Telegram's
+   *Saved Messages* and save it to your phone from there (works up to 2 GB,
+   4 GB with Premium; delete it from Saved Messages afterwards), or copy it
+   over a USB cable. Avoid other cloud services: the zip holds your private
+   messages.
+3. **Open it in the Files app → Share → Telegram.** Telegram recognises it as
+   a chat history and asks which chat to import it into.
+
+Telegram's app decides how media is shown here. Round videos, GIFs and
+stickers may come out as ordinary videos or images; option 2 keeps them exact.
+
+### Option 2: import directly from your computer
+
+Gives exact media types and checks the destination chat first. Needs an API ID
+and hash from <https://my.telegram.org> → *API development tools* (use your
+own).
+
+```sh
+t-gram import ChatExport_2024-11-17             # pick the destination from your chats and contacts
+t-gram import ChatExport_2024-11-17 --to @bob   # or by public username
+```
+
+You log in (phone number, login code, 2FA password if set), pick the
+destination, review Telegram's confirmation text and type `IMPORT`.
+
+**Either way**, `t-gram inspect ChatExport_2024-11-17 --list-media` shows what
+would be imported first, offline.
 
 > [!IMPORTANT]
 > **Before importing, check these:**
 > - **Import into an empty chat or a new group** if you can. In a chat that
 >   already has messages, Telegram modifies the messages dated later than the
->   imported content (see the [FAQ](#faq)). t-gram points this out before you
+>   imported content (see the [FAQ](#faq)). Option 2 points this out before you
 >   confirm.
 > - **Do a trial first** with `--limit 20` into a new group, and make sure it
 >   contains messages from both people.
@@ -111,11 +137,13 @@ If Telegram rejects a detail for a file, that file is retried in simpler form,
 so one odd file can't block the import. Files over Telegram's **2000 MB**
 upload limit become a short note.
 
-**Large chats** are split into imports of 10,000 messages / 2 GB of media,
-imported oldest first. Each import is retried on temporary failures, and
-`--start-batch N` resumes an interrupted run. Every import after the first
-lands in a chat that is no longer empty, so t-gram warns and prints the options
-to import in one go instead (e.g. `--batch-messages 25000`).
+**Large chats** are imported in one go, however large, and the import is
+retried on temporary failures. You can split a chat into parts with
+`--batch-messages` / `--batch-media-mb`, but only do so if Telegram refuses one
+big import. In tests, Telegram placed each import *before* the messages
+already in the chat, and changed the dates of those messages to the day of the
+import. t-gram therefore numbers the parts in import order: part 1 holds the
+newest messages and goes first. `pack` writes one zip per part.
 
 ## Security
 
@@ -123,7 +151,7 @@ to import in one go instead (e.g. `--batch-messages 25000`).
 | --- | --- |
 | A crafted export makes t-gram upload other files (`../../.ssh/id_rsa`) | Paths are confined to the export folder. Traversal, absolute paths, symlinks (`O_NOFOLLOW_ANY`), hard links, FIFOs and files swapped after checking are all refused. |
 | Message text forges messages or attachments | Lines that look like message headers are neutralised, attachment markers defused, and upload names randomised. |
-| The login session is stolen | It lives only in memory, and t-gram always logs out: on success, error, Ctrl-C, SIGTERM, a closed terminal, or a panic. |
+| The login session is stolen | `pack` never logs in. For `import`, the session lives only in memory, and t-gram always logs out: on success, error, Ctrl-C, SIGTERM, a closed terminal, or a panic. |
 | Credentials leak | The API hash and 2FA password are read without echo and wiped after use. The password is checked with SRP, so it is never sent. |
 | Terminal escape sequences or look-alike names | All printed text is stripped of control, bidi and zero-width characters. |
 | Hostile input exhausts memory or crashes the tool | Parsing is bounded and streamed. The code is `unsafe`-free, and outside tests it denies `unwrap`, `panic!` and unchecked indexing. |
@@ -134,20 +162,22 @@ Exports are private: this repository ignores `examples/` for local test data.
 ## CLI reference
 
 ```text
+t-gram pack    <EXPORT_DIR> [OPTIONS]   write a zip to share to Telegram on your phone
+t-gram import  <EXPORT_DIR> [OPTIONS]   log in and import directly
 t-gram inspect <EXPORT_DIR> [OPTIONS]   preview offline; sends nothing
-t-gram import  <EXPORT_DIR> [OPTIONS]   log in and import
 ```
 
 | Option | Description |
 | --- | --- |
+| `--out <FILE>` | *(pack)* Where to write the zip (default: next to the export folder) |
 | `--list-media` | *(inspect)* List every media file and how it will appear |
 | `--write-chat-txt <FILE>` | *(inspect)* Save the generated chat file (new file, readable only by you) |
 | `--to <@USERNAME>` | *(import)* Destination by public username |
-| `--start-batch <N>` | *(import)* Resume an interrupted import at batch `N` |
+| `--start-batch <N>` | *(import)* Resume an interrupted split import at part `N` |
 | `--since <DATE>` | Only messages from this date on, in your local time (`2019-06-01` or `"2019-06-01 18:30"`) |
 | `--limit <N>` | Only the first `N` messages, from `--since` on if given (trial runs) |
 | `--utc-offset <+HH:MM>` | Time zone for the timestamps (default: your computer's) |
-| `--batch-messages <N>`, `--batch-media-mb <MB>` | Batch size (default 10000 / 2048) |
+| `--batch-messages <N>`, `--batch-media-mb <MB>` | Split into parts (off by default; see [Large chats](#what-gets-imported)) |
 | `--no-reply-quotes` | No quote line on replies |
 
 Credentials are prompted for. `TG_API_ID` and `TG_API_HASH` also work, but

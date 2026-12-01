@@ -27,6 +27,7 @@ pub mod export;
 pub mod import;
 pub mod limits;
 pub mod model;
+pub mod pack;
 pub mod probe;
 pub mod safe_fs;
 pub mod sanitize;

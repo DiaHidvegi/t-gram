@@ -27,12 +27,14 @@
 //!
 //! # Batching
 //!
-//! Large chats are split into [`Batch`]es, each a complete, independent
-//! import (its own chat file and media), imported oldest-first,
-//! deterministically so an interrupted run can resume. Note that every
-//! import after the first goes into a chat that is no longer empty, and
-//! Telegram was seen to give such an import today's date; callers should
-//! tell the user.
+//! A chat can be split into [`Batch`]es ("parts"), each a complete,
+//! independent import. Observed Telegram behaviour shapes how:
+//!
+//! * Telegram places each import **before** the messages already in the
+//!   chat, so parts are returned in import order: newest messages first.
+//! * Every import after the first changes the dates of the messages already
+//!   in the chat to the day of the import. Splitting therefore cannot keep
+//!   all dates, and is off by default ([`BatchLimits::default`]).
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -63,13 +65,14 @@ pub struct BatchLimits {
 }
 
 impl Default for BatchLimits {
-    /// 10,000 messages (the most WhatsApp itself puts into one export with
-    /// media), 2 GiB of media and 64 MiB of text per batch.
+    /// No splitting: one import, however large (each split-off part would
+    /// change the dates of the parts imported before it). Only the chat text
+    /// is capped, at Telegram's upload limit.
     fn default() -> Self {
         Self {
-            max_messages: 10_000,
-            max_media_bytes: 2 * 1024 * 1024 * 1024,
-            max_chat_bytes: 64 * 1024 * 1024,
+            max_messages: usize::MAX,
+            max_media_bytes: u64::MAX,
+            max_chat_bytes: crate::limits::MAX_MEDIA_BYTES,
         }
     }
 }
@@ -217,7 +220,9 @@ impl Batch {
 /// Everything needed to perform the import.
 #[derive(Debug, Clone)]
 pub struct ImportPlan {
-    /// The imports to perform, oldest first. Never empty.
+    /// The imports to perform, in the order they must be imported: newest
+    /// messages first, numbered 1, 2, … in that order (Telegram places each
+    /// import before the messages already in the chat). Never empty.
     pub batches: Vec<Batch>,
     /// Number of messages across all batches.
     pub message_count: usize,
@@ -246,12 +251,18 @@ impl ImportPlan {
 
     /// All batches' chat text concatenated (for review).
     pub fn chat_txt(&self) -> String {
-        self.batches.iter().map(|b| b.chat_txt.as_str()).collect()
+        // Chronological, i.e. the reverse of import order.
+        self.batches
+            .iter()
+            .rev()
+            .map(|b| b.chat_txt.as_str())
+            .collect()
     }
 
     /// Iterate over all planned media.
     pub fn media(&self) -> impl Iterator<Item = &PlannedMedia> {
-        self.batches.iter().flat_map(|b| b.media.iter())
+        // Chronological, i.e. the reverse of import order.
+        self.batches.iter().rev().flat_map(|b| b.media.iter())
     }
 }
 
@@ -415,6 +426,12 @@ pub fn render(chat: &Chat, root: &ExportRoot, options: &RenderOptions) -> Result
         return Err(Error::Empty(
             "no messages with content to import".to_string(),
         ));
+    }
+    // Telegram places each import before the messages already in the chat,
+    // so the newest part must be imported first.
+    plan.batches.reverse();
+    for (index, batch) in plan.batches.iter_mut().enumerate() {
+        batch.number = index + 1;
     }
     Ok(plan)
 }
@@ -1100,16 +1117,18 @@ mod tests {
             ..test_options()
         };
         let plan = render(&chat(messages.clone()), &root, &options).unwrap();
+        // Import order: newest part first, numbered 1, 2, 3 in that order.
         let sizes: Vec<_> = plan.batches.iter().map(|b| b.message_count).collect();
-        assert_eq!(sizes, [10, 10, 5]);
+        assert_eq!(sizes, [5, 10, 10]);
         let numbers: Vec<_> = plan.batches.iter().map(|b| b.number).collect();
         assert_eq!(numbers, [1, 2, 3]);
+        assert!(plan.batches[0].first > plan.batches[1].last);
+        assert!(plan.batches[1].first > plan.batches[2].last);
         assert_eq!(plan.message_count, 25);
-        // Batches are consecutive and together equal the unbatched output.
+        // No splitting by default; the parts together equal the single import.
         let single = render(&chat(messages), &root, &test_options()).unwrap();
         assert_eq!(single.batches.len(), 1);
         assert_eq!(plan.chat_txt(), single.chat_txt());
-        assert!(plan.batches[0].last < plan.batches[1].first);
     }
 
     #[test]
@@ -1138,7 +1157,8 @@ mod tests {
             .iter()
             .map(|b| (b.message_count, b.media.len()))
             .collect();
-        assert_eq!(layout, [(2, 2), (1, 1), (2, 1), (1, 0)]);
+        // Newest part first.
+        assert_eq!(layout, [(1, 0), (2, 1), (1, 1), (2, 2)]);
         // Every batch references exactly its own media, nothing else.
         for batch in &plan.batches {
             let refs = batch.chat_txt.matches("<attached: ").count();
